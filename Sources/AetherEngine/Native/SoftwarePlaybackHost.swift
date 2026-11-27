@@ -215,6 +215,8 @@ final class SoftwarePlaybackHost {
 
     /// #846: set by the load before `load(demuxer:...)`; non-nil runs the upscale stage on every decoded frame.
     var upscalePlan: UpscalePlan?
+    /// Which scaler a mid-stream size change gets (`FrameUpscaler`); nil keeps the plan's.
+    var upscaleSizePolicy: UpscaleSizePolicy?
 
     /// The stage built for the current plan (a `FrameUpscaler`), nil when none was.
     /// Typed loosely because the class does not exist in simulator builds or before OS 26.
@@ -603,7 +605,8 @@ final class SoftwarePlaybackHost {
         audioTimeBaseSeconds = timeBaseSeconds
         audioRoute = made.route
         audioRouteTakesAtmosActivator = made.route.takesAtmosOutputActivator
-        audioShapingApplied = audioShaping.isActive && made.route == .pcm
+        audioShapingApplied = audioShaping.isActive(forSourceChannels: stream.pointee.codecpar.pointee.ch_layout.nb_channels)
+            && made.route.carriesShaping
         selection.replace(streamIndex: index, decoder: made.producer, timeBaseSeconds: timeBaseSeconds)
         outgoing?.close()
         let clock = audioOutput?.currentTimeSeconds ?? .nan
@@ -1145,7 +1148,7 @@ final class SoftwarePlaybackHost {
         switch route {
         case .pcm: return .decoded
         case .compressedEAC3JOC: return .streamCopy
-        case .apac, .pcmBed, .decodedEAC3JOC: return .bridged
+        case .apac, .pcmBed, .binauralBed, .decodedEAC3JOC: return .bridged
         }
     }
 
@@ -1354,7 +1357,8 @@ final class SoftwarePlaybackHost {
         #if !targetEnvironment(simulator)
         if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *) {
             let interval = frameRate.flatMap { $0.isFinite && $0 > 0 ? 1 / $0 : nil } ?? 1.0 / 25
-            guard let stage = FrameUpscaler(plan: plan, frameInterval: interval, buildQueue: FrameUpscaler.stageBuildQueue)
+            guard let stage = FrameUpscaler(plan: plan, frameInterval: interval, buildQueue: FrameUpscaler.stageBuildQueue,
+                                            sizePolicy: upscaleSizePolicy)
             else { return handler }
             frameUpscaler = stage
             let pipeline = makeFramePipeline(handler) { buffer, pts, _ in stage.begin(buffer, pts: pts) }
@@ -1700,7 +1704,8 @@ final class SoftwarePlaybackHost {
                 // A stop() can land on the suspension above, as on the ones below.
                 guard !stopRequested else { made.producer.close(); return }
                 self.audioDecoder = made.producer
-                self.audioShapingApplied = audioShaping.isActive && made.route == .pcm
+                self.audioShapingApplied = audioShaping.isActive(forSourceChannels: acp.pointee.ch_layout.nb_channels)
+                    && made.route.carriesShaping
                 self.audioRoute = made.route
                 self.audioRouteTakesAtmosActivator = made.route.takesAtmosOutputActivator
                 self.audioStreamIndex = resolvedAudioIdx
@@ -1739,6 +1744,7 @@ final class SoftwarePlaybackHost {
         // #112: split-PES PGS streams (MPEG-TS) need display-set reassembly in the packet
         // store; the tap sink consults this per packet.
         self.splitDisplaySetSubtitleStreamIndices = dem.splitDisplaySetSubtitleStreamIndices()
+        subtitleHeaderEventSink?(dem.subtitleTrackInfos())
 
         // AudioOutput owns the AVSampleBufferRenderSynchronizer (master clock). Created unconditionally: video-only previously got no clock (frozen frame, currentTime=0). Layer attached in play() after the engine hangs it in the view hierarchy (attaching free-floating fails FigVideoQueueRemote -12080 on tvOS 26+).
         let audioOutput = AudioOutput()
@@ -1979,6 +1985,9 @@ final class SoftwarePlaybackHost {
     /// the packet pointer never escapes the demux thread. The trailing Bool marks packets of
     /// split-PES PGS streams (MPEG-TS) that need display-set reassembly in the store.
     nonisolated(unsafe) var subtitleTapSink: (@Sendable (Int32, UnsafeMutablePointer<AVPacket>, AVRational, Bool) -> Void)?
+    /// AE#1127: handed the subtitle tracks once at load, before the demux loop starts, so the events a
+    /// muxer left in a track's header reach the session's packet store.
+    nonisolated(unsafe) var subtitleHeaderEventSink: (@Sendable ([TrackInfo]) -> Void)?
 
     /// #112 rework: embedded subtitle stream indices + time bases, captured at load before the
     /// demux loop starts (the SW host applies no stream discard, so these packets already flow).
@@ -3758,6 +3767,9 @@ final class SoftwarePlaybackHost {
                 ) {
                 case .pauseForRebuffer:
                     rebuffering = true
+                    // Clock first, flag second: `isRebuffering` reaches the main actor on its own hop,
+                    // and a reader there must never see the flag over a clock that still runs.
+                    aOut.pause()
                     noteRebuffering(true)
                     resumePlacement = nil
                     let resumesAt = cushion.map { ", resumes at \(String(format: "%.1f", $0))s ahead" } ?? ""
@@ -3766,16 +3778,15 @@ final class SoftwarePlaybackHost {
                         + "(lead=\(String(format: "%.2f", lead))s\(resumesAt))",
                         category: .swPlayback
                     )
-                    aOut.pause()
                 case .resume:
                     rebuffering = false
+                    aOut.setRate(currentRate())
                     noteRebuffering(false)
                     EngineLog.emit(
                         "[SWHost] rebuffered: resuming clock (lead=\(String(format: "%.2f", lead))s "
                         + "ahead=\(String(format: "%.2f", ahead))s)",
                         category: .swPlayback
                     )
-                    aOut.setRate(currentRate())
                     // A source that paused comes back one of two ways: it skips what it missed and
                     // continues near real time, or it hands the whole backlog over at once. The
                     // second leaves the picture the length of the pause behind the newest media,
@@ -4214,9 +4225,10 @@ final class SoftwarePlaybackHost {
         // drops). Video packets now PARK in a bounded FIFO while audio keeps decoding up to
         // AudioLookaheadPolicy.targetLeadSeconds ahead of the clock, and a genuine underrun
         // pauses the clock for a rebuffer (AudioLookaheadPolicy.clockAction) instead of
-        // letting it free-run, mirroring the DVR feeder arm. Ordinary Live also parks video,
-        // but never pauses its clock for rebuffering. Its forward-only producer keeps already
-        // parked video runnable while source I/O waits; DVR retains its separate feeder.
+        // letting it free-run, mirroring the DVR feeder arm. Ordinary Live (no DVR window) parks
+        // video the same way and pauses its clock on a dry source too (AE#1121); its forward-only
+        // producer keeps already parked video runnable while source I/O waits. DVR retains its
+        // separate feeder.
         var parkedVideo: [UnsafeMutablePointer<AVPacket>] = []
         let parkedVideoCap = readGateBudget.parkedVideoCap
         let targetAudioLead = readGateBudget.audioLeadSeconds
@@ -4325,9 +4337,9 @@ final class SoftwarePlaybackHost {
         func releaseRebufferHold(_ why: String) {
             guard rebuffering else { return }
             rebuffering = false
+            audioOutput?.setRate(currentRate())
             noteRebuffering(false)
             EngineLog.emit("[SWHost] releasing rebuffer hold: \(why)", category: .swPlayback)
-            audioOutput?.setRate(currentRate())
         }
 
         // #337 on the decoupled path. The lockstep gate arms the clock off the packet it is
@@ -4351,12 +4363,41 @@ final class SoftwarePlaybackHost {
             armFromVideoPacket(head, aOut)
         }
 
+        /// The newest timestamp among the parked packets, in source seconds; B-frames park out of
+        /// presentation order, so the FIFO's last packet is not necessarily it. nil when any packet has
+        /// none, since that one could be the newest.
+        func newestParkedVideoSeconds() -> Double? {
+            guard videoTimeBaseSeconds > 0, !parkedVideo.isEmpty else { return nil }
+            var newest = Int64.min
+            for p in parkedVideo {
+                guard p.pointee.pts != Int64.min else { return nil }
+                newest = max(newest, p.pointee.pts)
+            }
+            return Double(newest) * videoTimeBaseSeconds
+        }
+
+        /// What made the end-of-media drain stop on a late tail, for the log line at the end.
+        var lateParkedTail: (count: Int, newest: Double, clock: Double)?
+
+        /// Direct Live only: its AE#1121 rebuffer can leave the clock stopped at the end, and only a running
+        /// timebase drains the layer. Not while paused, which waits for play as before, and not for VOD,
+        /// whose slow decoder still hands its late tail over.
+        func endMayFreeLateParkedTail() -> Bool {
+            guard directLiveSource != nil, isPlaying(), clockArmed(),
+                  let newest = newestParkedVideoSeconds(), let clock = audioOutput?.currentTimeSeconds,
+                  SoftwareEndOfMediaClock.parkedTailIsBehindClock(newestParkedSeconds: newest, clockSeconds: clock)
+            else { return false }
+            lateParkedTail = (parkedVideo.count, newest, clock)
+            return true
+        }
+
         enum ParkWait {
             /// Hold the read until audio is back under its lead target / the FIFO under its cap.
             case readGate
             /// Retain the already-read packet until its allocation fits, without dropping it.
             case packetCapacity(Int)
-            /// Feed the whole parked tail out (seam flush, end of media).
+            /// Feed the parked tail out at end of media, until it is empty or, on direct Live while
+            /// playing, all of it is behind the clock (`endMayFreeLateParkedTail`).
             case drainAll
         }
 
@@ -4383,7 +4424,7 @@ final class SoftwarePlaybackHost {
                         )
                     } ?? false
                 case .drainAll:
-                    return !parkedVideo.isEmpty
+                    return !parkedVideo.isEmpty && !endMayFreeLateParkedTail()
                 }
             }
             while stillWaiting(), !stopRequested(), !backgroundAudioOnly() {
@@ -4421,43 +4462,57 @@ final class SoftwarePlaybackHost {
         }
 
         // Pause the master clock when the audio lead is genuinely exhausted, resume once the
-        // rebuffer target is met. In this loop there is no ring to distinguish decode lag
+        // rebuffer target is met. For VOD this loop has no ring to distinguish decode lag
         // from a dry source, so a sub-threshold lead IS treated as source-starved - the
         // pauseArmOpen latch keeps that from firing on realtime-paced sources that never had
         // a lead to lose.
         func applyAudioClockAction() {
-            guard !isLive, decoupleAudio, clockArmed(), let aOut = audioOutput else { return }
+            guard decoupleAudio, clockArmed(), let aOut = audioOutput else { return }
             let lead = lastEnqueuedAudioPtsSec.isFinite
                 ? lastEnqueuedAudioPtsSec - aOut.currentTimeSeconds : 0
-            pauseArmOpen = AudioLookaheadPolicy.pauseArmOpens(wasOpen: pauseArmOpen, lead: lead)
-            guard pauseArmOpen, isPlaying() || rebuffering else { return }
-            switch AudioLookaheadPolicy.clockAction(
-                rebuffering: rebuffering,
-                lastFedAudioPTS: lastEnqueuedAudioPtsSec,
-                clockSeconds: aOut.currentTimeSeconds,
-                atRingEnd: true,
-                // End of media releases the hold explicitly in the read path below; there is no
-                // ring here whose end this could be read from.
-                sourceEnded: false
-            ) {
+            let action: AudioLookaheadPolicy.ClockAction
+            if let directLiveSource {
+                // AE#1121: this route has a queue to read dryness off, so it needs no pause arm.
+                guard isPlaying() || rebuffering else { return }
+                action = AudioLookaheadPolicy.directLiveClockAction(
+                    rebuffering: rebuffering,
+                    clockRunning: aOut.rate != 0,
+                    lastFedAudioPTS: lastEnqueuedAudioPtsSec,
+                    clockSeconds: aOut.currentTimeSeconds,
+                    sourceDry: { directLiveSource.packets.queuedPacketCount == 0 })
+            } else {
+                pauseArmOpen = AudioLookaheadPolicy.pauseArmOpens(wasOpen: pauseArmOpen, lead: lead)
+                guard pauseArmOpen, isPlaying() || rebuffering else { return }
+                action = AudioLookaheadPolicy.clockAction(
+                    rebuffering: rebuffering,
+                    lastFedAudioPTS: lastEnqueuedAudioPtsSec,
+                    clockSeconds: aOut.currentTimeSeconds,
+                    atRingEnd: true,
+                    // End of media releases the hold explicitly in the read path below; there is no
+                    // ring here whose end this could be read from.
+                    sourceEnded: false
+                )
+            }
+            switch action {
             case .pauseForRebuffer:
                 rebuffering = true
+                // Clock first, flag second, as in the DVR feeder: the flag hops to the main actor.
+                aOut.pause()
                 noteRebuffering(true)
                 EngineLog.emit(
                     "[SWHost] audio lead exhausted (\(String(format: "%.2f", lead))s); "
                     + "pausing clock for rebuffer",
                     category: .swPlayback
                 )
-                aOut.pause()
             case .resume:
                 rebuffering = false
+                aOut.setRate(currentRate())
                 noteRebuffering(false)
                 EngineLog.emit(
                     "[SWHost] rebuffered to \(String(format: "%.2f", lead))s audio lead; "
                     + "resuming clock",
                     category: .swPlayback
                 )
-                aOut.setRate(currentRate())
             case .none:
                 break
             }
@@ -4567,11 +4622,21 @@ final class SoftwarePlaybackHost {
                         // The empty-source wait may last indefinitely; publish the final drain
                         // before sleeping so SWDiag does not retain an already-consumed packet.
                         diag?.update(lastAudioPts: diagAudioPtsSec, parked: parkedVideo.count,
-                                     rebuffering: false, generation: diagAudioPtsGeneration)
+                                     rebuffering: rebuffering, generation: diagAudioPtsGeneration)
                     }
                     let maximumWait: TimeInterval?
                     if parkedVideo.isEmpty {
-                        maximumWait = nil
+                        // AE#1121: Live wakes when its clock would reach the underrun point, so the
+                        // pause at the top of the next iteration catches a stalled source. Background
+                        // audio never takes that pause, so it keeps sleeping until data arrives.
+                        maximumWait = directLiveSource == nil ? nil
+                            : AudioLookaheadPolicy.directLiveSourceWaitSeconds(
+                                clockArmed: clockArmed(),
+                                clockRunning: isPlaying() && !backgroundAudioOnly()
+                                    && (audioOutput?.rate ?? 0) != 0,
+                                lastFedAudioPTS: lastEnqueuedAudioPtsSec,
+                                clockSeconds: audioOutput?.currentTimeSeconds ?? .nan,
+                                rate: currentRate())
                     } else if directLiveSource != nil {
                         maximumWait = readyVideo ? 0 : 0.01
                     } else {
@@ -4630,8 +4695,16 @@ final class SoftwarePlaybackHost {
                     }
                 }
                 releaseRebufferHold("end of media, nothing left to rebuffer from")
+                lateParkedTail = nil
                 waitForRenderer(.drainAll)
                 guard admitsRead(genBeforeRead) else { return !stopRequested() }
+                if let late = lateParkedTail {
+                    EngineLog.emit(
+                        "[SWHost] end of media: \(late.count) parked video packets lie behind the clock "
+                        + "(newest \(String(format: "%.3f", late.newest))s, clock \(String(format: "%.3f", late.clock))s); "
+                        + "freeing them instead of waiting for the renderer",
+                        category: .swPlayback)
+                }
                 freeParkedVideo()
                 // The dual-layer decoder's flush drops what its sessions and the GPU still hold,
                 // which here is the last frames of the stream: hand those over first.
