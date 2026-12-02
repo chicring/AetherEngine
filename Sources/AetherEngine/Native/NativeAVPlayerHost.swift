@@ -164,6 +164,12 @@ final class NativeAVPlayerHost {
     func recoverFromPrematureEndForTesting() async -> Bool {
         await recoverFromPrematureEnd()
     }
+
+    /// Stands in for an item that reports a seekable range, without opening media.
+    func setSeekableRangeForTesting(start: Double, end: Double) {
+        seekableStart = start
+        seekableEnd = end
+    }
     #endif
 
     /// Monotonic observation time for peak freshness, independent of the media clock.
@@ -281,6 +287,25 @@ final class NativeAVPlayerHost {
     /// every option (a timed-out silent 0-track park leaves it nil; the gate supplies a fallback).
     var startupReadinessGateActive: Bool = false
     private(set) var lastSuppressedStartupFailure: String?
+
+    /// AE#1143: the display-rejection code the current item failed with, classified the way the
+    /// reactive path in `handleItemFailed` does (a withheld I-frame playlist's -1100 reads -11848).
+    /// Read off the item, not stashed by `handleItemFailed`: the status KVO reaches the main actor
+    /// through a Task, so the gate's poll can see `.failed` before that handler has run.
+    var startupDisplayRejectionCode: Int? {
+        guard let item = playerItem, item.status == .failed else { return nil }
+        return displayRejectionCode(of: item)
+    }
+
+    private func displayRejectionCode(of item: AVPlayerItem) -> Int? {
+        guard let error = item.error as NSError? else { return nil }
+        let withheld = iFramePlaylistWithheld?() ?? false
+        guard MasterFallbackDecision.isMasterRejection(error,
+            mediaErrorCodes: item.errorLog()?.events.map(\.errorStatusCode) ?? [],
+            iFramePlaylistWithheld: withheld) else { return nil }
+        let code = MasterFallbackDecision.rejectionCode(for: error, iFramePlaylistWithheld: withheld)
+        return MasterFallbackDecision.isDisplayRejectionCode(code) ? code : nil
+    }
 
     // MARK: - Seek landing state
 
@@ -1262,7 +1287,9 @@ final class NativeAVPlayerHost {
                 lastSuppressedStartupFailure = desc
                 EngineLog.emit(
                     "[NativeAVPlayerHost] #\(sessionID) startup .failed (code=\(code.map(String.init) ?? "?")) "
-                    + "held by the readiness gate: \(desc)",
+                    + "held by the readiness gate"
+                    + (displayRejectionCode(of: item).map { ", a display refusal (code=\($0))" } ?? "")
+                    + ": \(desc)",
                     category: .engine)
                 return
             }

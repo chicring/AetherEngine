@@ -555,9 +555,9 @@ extension AetherEngine {
                 releaseAt: playhead + Self.subtitleDrainHarvestGapReleaseLeadSeconds,
                 isRead: store.harvestReadCheck())
             work.channels.append(SubtitleDrainChannelWork(
-                channel: channel, streamIndex: streamIndex, store: store, plan: plan, isReset: isReset,
+                channel: channel, streamIndex: streamIndex, store: store, isReset: isReset,
                 window: window, coverageStart: coverageStart, retained: retained,
-                decoder: decoder, entries: entries, batchEnd: batchEnd, decodeEnd: step.decodeEnd,
+                decoder: decoder, entries: entries, decodeEnd: step.decodeEnd,
                 gapHold: step.hold))
         }
         return work
@@ -585,13 +585,11 @@ extension AetherEngine {
             guard subtitlePacketStore(for: channel) === store,
                   subtitleDrainTargets[channel] == streamIndex,
                   subtitleDrainDecoders[channel] === job.decoder else { continue }
-            let plan = job.plan
             let isReset = job.isReset
             let window = job.window
             let coverageStart = job.coverageStart
             let retained = job.retained
             let entries = job.entries
-            let batchEnd = job.batchEnd
             let decodeEnd = job.decodeEnd
             let gapHold = job.gapHold
             // #271: bind the channel's cue array ONCE for the whole batch. `subtitleCues` is
@@ -1176,11 +1174,14 @@ extension AetherEngine {
         // keyframe instead. On Matroska that is a different cluster, so a landing cue further back
         // than one keyframe is behind the read head before the first packet arrives and the seek
         // destination stays dark. Lowest index matches what the score used to elect.
-        let seekAnchor = streams.min() ?? -1
+        //
+        // AE#1142: only among the routed streams whose index reaches the target, picked per move
+        // (`reposition`); a sparse first track would otherwise clamp the seek to its first cue.
+        let anchorCandidates = streams.sorted()
         let engineDisplayDuration = await MainActor.run { [weak self] in self?.duration ?? 0 }
         let readFrom = landingWindow.readStart(for: startAt)
-        let landed = SubtitleForwardPrefetcher.reposition(
-            demuxer: demuxer, to: readFrom, anchorStreamIndex: seekAnchor,
+        let (landed, seekAnchor) = SubtitleForwardPrefetcher.reposition(
+            demuxer: demuxer, to: readFrom, anchorCandidates: anchorCandidates,
             fallbackDuration: engineDisplayDuration,
             timeout: Self.sideReaderSeekBudgetSeconds)
         // #416: this session reads forwards from here, and nothing below it is this reader's to
@@ -1198,7 +1199,7 @@ extension AetherEngine {
         // instead of rebuilding the session. Captures this session's positioning inputs, so an
         // in-place move cannot drift from the rules above.
         let reanchor = SubtitleForwardPrefetcher.SideReaderReanchor(
-            anchorStreamIndex: seekAnchor,
+            anchorCandidates: anchorCandidates,
             fallbackDuration: engineDisplayDuration,
             seekTimeout: Self.sideReaderSeekBudgetSeconds)
         // #250: the fence this session's read positions belong to, captured in the same hop that
@@ -2131,17 +2132,32 @@ extension AetherEngine {
         // `nativeSubtitleReapplyOrdinal`, and `nativeOrdinalToReplay` is guarded on
         // `currentOrdinal == nil`, so clearing it here would ARM the #170 carryover replay and
         // re-select on the next session-preserving reload, the opposite of the point.
-        if let active = activeSubtitleTrackIndex,
-           nativeSubtitleRenderingRequested
-            || RemoteHLSMediaSelection.ordinal(forTrackID: active) != nil
-            || injectedSubtitleRenditionNames[active] != nil,
-           let item = currentAVPlayer?.currentItem {
+        let deselectsItem = activeSubtitleTrackIndex.map { active in
+            nativeSubtitleRenderingRequested
+                || RemoteHLSMediaSelection.ordinal(forTrackID: active) != nil
+                || injectedSubtitleRenditionNames[active] != nil
+        } ?? false
+        // AE#1141: Off is idle at once, and a select still pre-filling must not land after it. A
+        // pick that is preparing or was refused has nothing on the item, so it ends here too.
+        // The superseded select no longer lifts the silence it handed back, so the off does, once
+        // its deselect has landed (AE#1052: AVKit asks for the old rendition until then).
+        var pendingLift: [NativeSubtitleCueStore] = []
+        if nativeSubtitleRenderingRequested,
+           deselectsItem || !nativeSubtitleSelectionState.emptySelectionMeansOff {
+            nativeSubtitleSelectGeneration &+= 1
+            setNativeSubtitleSelectionState(.idle)
+            pendingLift = silenceNativeRendition(ordinal: nil, displaying: nil)
+        }
+        if deselectsItem, let item = currentAVPlayer?.currentItem {
             Task { @MainActor in
+                defer { Self.liftNativeSilence(pendingLift) }
                 self.currentAVPlayer?.appliesMediaSelectionCriteriaAutomatically = false
                 guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else { return }
                 item.select(nil, in: group)
                 EngineLog.emit("[AetherEngine] subtitles off: legible selection cleared", category: .engine)
             }
+        } else {
+            Self.liftNativeSilence(pendingLift)
         }
         cancelSidecarTask()
         cancelSubtitleOCRWorker()   // Phase D: subtitles off = worker off (cursors persist)
@@ -2458,7 +2474,10 @@ extension AetherEngine {
         // `av_find_default_stream_index`'s +200 for `discard != AVDISCARD_ALL` and video takes the reference
         // on its own +75. Unlike the prefetcher there was never an accidental subtitle anchor here to lose,
         // so this is not part of the #230 regression, but the landing cue it drops is the same one.
-        let seekAnchor = pairs.map(\.streamIndex).min() ?? -1
+        //
+        // AE#1142: only a routed stream whose index reaches the target can anchor. A forced track
+        // whose first cue sits at 900 s otherwise clamps the seek there and parks the readers.
+        let seekAnchor = demuxer.sideReaderSeekAnchor(among: pairs.map(\.streamIndex), forSeconds: seekTo)
         if !demuxer.seekBounded(to: seekTo, anchorStreamIndex: seekAnchor,
                                 timeout: Self.sideReaderSeekBudgetSeconds) {
             demuxer.markTimestampSeekUnreliable()
@@ -2726,6 +2745,8 @@ extension AetherEngine {
         nativeSubtitleSelectGeneration &+= 1
         let generation = nativeSubtitleSelectGeneration
         let marker = nativeSubtitleSelectionIsMarker
+        // AE#1141: preparing from this call on, so the empty selection on the way reads as that, not as Off.
+        setNativeSubtitleSelectionState(ordinal.map { .preparing(ordinal: $0) } ?? .idle)
         // AE#1052: a marker is never filled, so it arms nothing, and it disarms an OCR worker a
         // PiP round trip left running.
         syncSubtitleOCRWithNativeSelection(ordinal: marker ? nil : ordinal)
@@ -2744,6 +2765,9 @@ extension AetherEngine {
                                                  displaying: marker ? nil : ordinal)
         guard let item = currentAVPlayer?.currentItem else {
             Self.liftNativeSilence(pendingLift)
+            // Nothing to select on (software path, or a call ahead of the item). A later replay
+            // onto a fresh item (#93 recovery) moves the state on again.
+            if let ordinal { setNativeSubtitleSelectionState(.refused(ordinal: ordinal)) }
             return
         }
         // Capture track list; avoid capturing self to keep MainActor re-entrancy to one hop.
@@ -2755,8 +2779,11 @@ extension AetherEngine {
             // explicit legible selection until a view refresh. Pin manual selection so the explicit choice
             // renders immediately and survives.
             currentAVPlayer?.appliesMediaSelectionCriteriaAutomatically = false
-            guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else { return }
-            guard !group.options.isEmpty else { return }
+            guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible),
+                  !group.options.isEmpty else {
+                if let ordinal { publishNativeSubtitleSelectionState(.refused(ordinal: ordinal), generation: generation) }
+                return
+            }
             guard generation == nativeSubtitleSelectGeneration else { return }
             guard let ordinal else {
                 item.select(nil, in: group)
@@ -2780,6 +2807,7 @@ extension AetherEngine {
             }
             guard let option = selected else {
                 EngineLog.emit("[AetherEngine] native subtitle select: no matching option for ordinal=\(ordinal) lang=\(ordinal < tracks.count ? (tracks[ordinal].language ?? "nil") : "?") groupOpts=\(group.options.count)", category: .engine)
+                publishNativeSubtitleSelectionState(.refused(ordinal: ordinal), generation: generation)
                 return
             }
             // #15: pre-fill BEFORE selecting, so AVPlayer fetches a populated rendition instead of racing the
@@ -2801,9 +2829,13 @@ extension AetherEngine {
                     guard generation == nativeSubtitleSelectGeneration else { return }
                 }
                 item.select(option, in: group)
-                let after = item.currentMediaSelection.selectedMediaOption(in: group)?.displayName ?? "nil"
+                let held = item.currentMediaSelection.selectedMediaOption(in: group)
                 EngineLog.emit("[AetherEngine] AE#1052 native subtitle marker: ordinal=\(ordinal) "
-                               + "selected=\(after), served empty", category: .engine)
+                               + "selected=\(held?.displayName ?? "nil"), served empty", category: .engine)
+                guard currentAVPlayer?.currentItem === item else { return }
+                publishNativeSubtitleSelectionState(
+                    Self.nativeSelectionStateAfterSelect(ordinal: ordinal, landed: held != nil),
+                    generation: generation)
                 return
             }
             var prefilledCues: Int?
@@ -2891,6 +2923,7 @@ extension AetherEngine {
                                + "is empty at the playhead, and AVKit caches what it is handed. "
                                + "Leaving it deselected; the readers' re-anchor retries once it has cues",
                                category: .engine)
+                publishNativeSubtitleSelectionState(.refused(ordinal: ordinal), generation: generation)
                 return
             }
             // #15: AVKit attaches the legible renderer to whatever selection is active when the rendering
@@ -2901,6 +2934,8 @@ extension AetherEngine {
             EngineLog.emit("[AetherEngine] native subtitle select: item=\(itemID) opt=\(option.displayName) groupOpts=\(group.options.count) criteriaAuto=\(currentAVPlayer?.appliesMediaSelectionCriteriaAutomatically ?? true) itemIsCurrent=\(currentAVPlayer?.currentItem === item)", category: .engine)
             item.select(nil, in: group)
             try? await Task.sleep(nanoseconds: 100_000_000)
+            // AE#1141: an Off or a newer pick inside the hop wins.
+            guard generation == nativeSubtitleSelectGeneration else { return }
             item.select(option, in: group)
             let after = item.currentMediaSelection.selectedMediaOption(in: group)?.displayName ?? "nil"
             EngineLog.emit("[AetherEngine] native subtitle select done: selected=\(after) itemIsCurrent=\(currentAVPlayer?.currentItem === item)", category: .engine)
@@ -2913,11 +2948,64 @@ extension AetherEngine {
                   currentAVPlayer?.currentItem === item {
                 retries += 1
                 try? await Task.sleep(nanoseconds: 700_000_000)
+                guard generation == nativeSubtitleSelectGeneration else { return }
                 item.select(option, in: group)
                 let retried = item.currentMediaSelection.selectedMediaOption(in: group)?.displayName ?? "nil"
                 EngineLog.emit("[AetherEngine] native subtitle select retry #\(retries): selected=\(retried)", category: .engine)
             }
+            // An item swapped out under the retries gets the pick replayed onto its successor.
+            guard currentAVPlayer?.currentItem === item else { return }
+            publishNativeSubtitleSelectionState(
+                Self.nativeSelectionStateAfterSelect(
+                    ordinal: ordinal,
+                    landed: item.currentMediaSelection.selectedMediaOption(in: group) != nil),
+                generation: generation)
         }
+    }
+
+    // MARK: - Selection state (AE#1141)
+
+    func setNativeSubtitleSelectionState(_ state: NativeSubtitleSelectionState) {
+        guard nativeSubtitleSelectionState != state else { return }
+        nativeSubtitleSelectionState = state
+        EngineLog.emit("[AetherEngine] AE#1141 native subtitle selection state: \(state)", category: .engine)
+    }
+
+    /// The state for the select `generation` names. A newer call owns the state otherwise.
+    func publishNativeSubtitleSelectionState(_ state: NativeSubtitleSelectionState, generation: UInt64) {
+        guard generation == nativeSubtitleSelectGeneration else { return }
+        setNativeSubtitleSelectionState(state)
+    }
+
+    nonisolated static func nativeSelectionStateAfterSelect(ordinal: Int, landed: Bool) -> NativeSubtitleSelectionState {
+        landed ? .selected(ordinal: ordinal) : .refused(ordinal: ordinal)
+    }
+
+    /// Load and stop. A reload carrying a pick keeps reading `preparing` through its own stop. The
+    /// generation moves too, so a select still running for the old item writes nothing here.
+    func resetNativeSubtitleSelectionState() {
+        nativeSubtitleSelectGeneration &+= 1
+        setNativeSubtitleSelectionState(Self.nativeSelectionStateAfterReset(carrying: nativeSubtitleSelectionCarry))
+    }
+
+    nonisolated static func nativeSelectionStateAfterReset(carrying ordinal: Int?) -> NativeSubtitleSelectionState {
+        ordinal.map { .preparing(ordinal: $0) } ?? .idle
+    }
+
+    /// Starts a reload's carry and returns the one it replaces, for `endNativeSubtitleSelectionCarry`.
+    func beginNativeSubtitleSelectionCarry(_ ordinal: Int?) -> Int? {
+        let previous = nativeSubtitleSelectionCarry
+        nativeSubtitleSelectionCarry = ordinal ?? previous
+        return previous
+    }
+
+    /// A replay that ran has set the state itself. Without one nothing is selected any more, which
+    /// covers a reload that threw before it got there.
+    func endNativeSubtitleSelectionCarry(restoring previous: Int?) {
+        nativeSubtitleSelectionCarry = previous
+        guard previous == nil, nativeSubtitleReapplyOrdinal == nil,
+              case .preparing = nativeSubtitleSelectionState else { return }
+        setNativeSubtitleSelectionState(.idle)
     }
 
     /// #88: ordinal of the table entry backing an active track id: embedded ids match
@@ -3449,9 +3537,8 @@ extension AetherEngine {
             }
             let option = group.options[index]
             // The provider too: a background teardown (#597) can release the stand-in under a kept item.
-            let isCurrent = { [weak self] () -> Bool in
-                guard let self else { return false }
-                return generation == self.injectedRenditionSelectGeneration
+            let isCurrent = { () -> Bool in
+                generation == self.injectedRenditionSelectGeneration
                     && self.activeSubtitleTrackIndex == id
                     && self.currentAVPlayer?.currentItem === item
                     && self.remoteHLSSubtitleProxy?.provider === provider
@@ -3561,14 +3648,12 @@ struct SubtitleDrainChannelWork {
     let channel: SubtitleChannel
     let streamIndex: Int32
     let store: SubtitlePacketStore
-    let plan: SubtitleDrainPlan
     let isReset: Bool
     let window: (from: Double, through: Double)
     let coverageStart: Double?
     let retained: SubtitleResolutionStatement.Retention?
     let decoder: EmbeddedSubtitleDecoder
     let entries: [StoredSubtitlePacket]
-    let batchEnd: Int
     let decodeEnd: Int
     let gapHold: SubtitleOverlayDrainer.HarvestGapHold?
 }

@@ -452,7 +452,7 @@ Both refusals are thrown BEFORE any teardown, so a refused correction leaves the
 
 | Thrown | When |
 | --- | --- |
-| `AetherEngineError.loadIdentityNotCorrectable(fields:)` | the closure changed `isLive`, `audioOnly`, `nativeRemoteHLS`, `sequentialOrigin`, `heldSourceConnection`, `sharedOutputRole` or `sourceDiagnosticsContext`. Load the source again instead. See note 1. |
+| `AetherEngineError.loadIdentityNotCorrectable(fields:)` | the closure changed `isLive`, `audioOnly`, `nativeRemoteHLS`, `sequentialOrigin`, `heldSourceConnection`, `sharedOutputRole`, `timelineOrigin` or `sourceDiagnosticsContext`. Load the source again instead. See note 1. |
 | `AetherEngineError.sessionNotReloadable(_:)` | there is no session, or the source is a custom `IOReader` that reported itself non-seekable and cannot be reopened at the current position. Its `SessionReloadRefusal` says which (`.noActiveSession` / `.customSourceNotSeekable`); a correction can also throw the cases below. |
 | `AetherEngineError.sessionNotReloadable(.softwarePathCannotRepresentSource)` | the correction moves a native session onto the software path, and the source's only signal is IPT-PQ-c2 (Dolby Vision HEVC Profile 5 or 20, AV1 Profile 10.0). The software decoders pass that on as YCbCr, so the picture would render green/purple. |
 | `AetherEngineError.sessionNotReloadable(.dualLayerRouteNeedsFreshLoad)` | the correction changes `preferDualLayerDolbyVision` (or `dolbyVisionHandling` or `dualLayerRoute` while the preference is on) on a custom `IOReader` Profile 7 session. The in-place rebuild keeps the route the session was loaded with; call `load()` again with the new option. |
@@ -464,6 +464,7 @@ Both refusals are thrown BEFORE any teardown, so a refused correction leaves the
 1. **Identity fields.** These name the session rather than tune it: each opens the source on a different pipeline or gives the session a different role. Changing one makes a different item, not a correction.
    - The engine writes `nativeRemoteHLS` and `sequentialOrigin` itself.
    - `heldSourceConnection` picks the transport when the source is opened, so a correction could not take effect (AE#377).
+   - `timelineOrigin` is written into the playlists the session was opened on.
    - `sourceDiagnosticsContext` identifies the original load and its requests. Pass a different context to a fresh `load()`. A tuning correction that keeps the context is allowed.
 2. **Upscale and picture processing routes.** `load()` decides the route, and the in-place rebuild does not re-run it. Turning upscaling off is honoured in place: the rebuilt session stays on the software path, delivers frames as decoded and clears `$activeUpscale`. Turning `videoProcessing` off works the same way and clears `$activeVideoProcessing`. URL sources re-run `load()` and are not refused.
 
@@ -559,7 +560,7 @@ A live H.264 / HEVC load never reaches that check. For those codecs it is VOD-on
 
 What to know:
 
-- **One-way.** `DecodePath` has `.automatic` and `.software`, and no `.native`. The engine only sends a route to software when the native path cannot serve it (AV1 without hardware decode, VP9, a forward-only source, MVC carriage). Forcing native there gives a black screen. A host's evidence can only ever be "this native session is not decoding".
+- **One-way.** `DecodePath` has `.automatic` and `.software`, and no `.native`. The engine only sends a route to software when the native path cannot serve it (AV1 without hardware decode or on tvOS, VP9, a forward-only source, MVC carriage). Forcing native there gives a black screen. A host's evidence can only ever be "this native session is not decoding".
 - **It does not override what the software path cannot represent.** A source whose only signal is IPT-PQ-c2 (Dolby Vision HEVC Profile 5 or 20, AV1 Profile 10.0) still fails the load with `dolbyVisionUnplayableOnSoftwarePath`, instead of decoding as YCbCr and rendering green/purple. A demuxed-audio live source still fails instead of playing silent. An override picks which host serves the session, not what that host can do.
 - **`nativeRemoteHLS` is a different route, with one exception.** There AVPlayer plays the remote playlist and the engine demuxes and decodes nothing, so usually there is no decode path to prefer. The engine logs that it ignored the preference, so it does not look applied. See the note on the exception below.
 - **An audio-only session honours it too.** With `audioOnly`, `.software` sends a codec AVPlayer could play (FLAC, ALAC, AAC, MP3, LPCM...) to the FFmpeg host (internal `AudioPlaybackHost`) instead of the AVPlayer audio host (internal `AudioAVPlayerHost`). The audio dispatch line in the log says the host asked for it. The cost is the system Now-Playing session: as for every audio-only source the FFmpeg host plays, `audioNowPlayingSession` is nil. A host that registers its transport commands on that session must drive Now Playing itself for such a session, through `MPNowPlayingInfoCenter.default()` and `MPRemoteCommandCenter.shared()`.
@@ -672,6 +673,8 @@ Every engine keeps decoding its audio, so switching the audible one is a volume 
 
 - **Audio session.** Only the last engine to stop releases it, and only if some engine in that round had `deactivatesAudioSessionOnStop`.
 - **Channel count.** The preferred output channel count follows the widest source among the playing engines, so a muted stereo tile cannot downmix a 5.1 one.
+- **Channel count after a renderer path.** The software and audio-only paths set the session's preferred channel count themselves; the native path leaves it to AVKit. When the last engine on a renderer path stops, or moves on to a native title without stopping, the engine writes back the value the session had before (0, "no preference", in a fresh process). Before this, a stereo title after a software-path 5.1 title reached a Sonos Arc as 5.1 PCM until the app restarted (Sodalite#256).
+- **A refused 7.1 preference.** When the route refuses a preference of 8, the engine asks for 6 next. tvOS does not try a smaller layout by itself. On a Sonos Arc, 8 was refused with error -50 and the output stayed in stereo, while 6 gave 5.1. Only a refusal counts: the output count right after a write can lag while the HDMI link renegotiates.
 - **Display criteria.** A reset waits until the last engine stops. That includes the resets a load runs to clear stale criteria. An engine that loads again as `.primary` in the meantime cancels its own pending reset; one that loads again as `.secondary` keeps it.
 - **Disk.** Each session gets an allowance for seek and timeshift history: a quarter of the free space, at most 2 GiB per session unless `liveDVRByteBudget` lifts it on the software route. It is taken from what the other running engines have not claimed yet, so side-by-side engines cannot claim the same space twice. A claim ends with the session.
 - **Stop every engine before you let go of it.** An engine counts as playing from `load()` until `stop()`, whatever its state, `.error` and `.ended` included. Stop an engine kept for reuse when its tile ends or fails, or the last real stop will not release the session. An engine released without `stop()` is noticed and dropped the next time another engine asks; until then it counts as playing.
@@ -974,7 +977,7 @@ A rebuild consumes no new stream. Anything a host sets up at the moment it hands
 
 | Symbol | Notes |
 | --- | --- |
-| `play()` | Rewinds first when parked at the final frame of a VOD; a no-op on `.ended`. |
+| `play()` | Rewinds first when parked at the final frame of a VOD; a no-op on `.ended`. During a `load()` it waits for the load, see below. |
 | `pause()`, `togglePlayPause()` | `togglePlayPause()` is ignored while seeking, idle, ended or failed. |
 | `seek(to:)` | `async`. Source-axis seconds. See [Seeking](#seeking). |
 | `seek(to:exact:)` | `async`. `seek(to:)` is this with `exact: false`. See [Seeking](#seeking). |
@@ -986,6 +989,15 @@ A rebuild consumes no new stream. Anything a host sets up at the moment it hands
 | `audioDelaySeconds`, `setAudioDelay(_:)` | Lip-sync correction. See [Audio delay](#audio-delay). |
 | `volume` | Pass 0.0 to 1.0 (not clamped). A write before a session exists is remembered and applied at load. |
 | `selectTitle(id:)`, `selectChapter(id:)` | Disc titles and chapters. See the note below. |
+
+**`play()` during a load.** A `play()` while a `load()` is still running does not reach AVPlayer and does not change `state` (AE#1117). The engine holds it, and only the end of the load acts on it.
+
+- An autostarting load starts by itself after its play gate (the wait for a display mode switch), so the press adds nothing. The load stays `.loading` until then.
+- A paused mount (`autoplay: false`) still settles at `.paused` when its item is ready, and starts playing when `load()` returns.
+- A `pause()` after the press withdraws it, and so does a second `togglePlayPause()`. A new title's `load()` and `stop()` drop it.
+- A session-preserving rebuild (`reloadAtCurrentPosition`, an audio switch) is not affected; it keeps the press its own way (AE#464).
+
+Before, such a press wrote `.playing` at once. On the harness that was 30 ms into the load, about 2 s before the first frame, so a host spinner fell early. On a paused mount the press was lost: the state read `.playing` for a moment and the session ended up paused.
 
 **Titles and chapters.** `selectTitle` is synchronous and returns before the switch. It rebuilds the session at the start of the new title, like a fresh load. A pick made while a `load` is still running waits for that load to return, as an audio pick does. When several picks wait like that, only the last one rebuilds. It ignores an unknown id, the title already playing, and a forward-only custom source; a reload that fails is only logged. `selectChapter` looks only in `discChapters` and seeks with `exact: true`. It cannot reach container chapters (`mediaChapters`): pass their `startSeconds` to `seek(to:exact: true)`.
 
@@ -1000,6 +1012,7 @@ A rebuild consumes no new stream. Anything a host sets up at the moment it hands
 Where a seek lands:
 
 - **Native.** A seek reports a landing only when AVPlayer completed it no more than 0.75 s short of the target (an overshoot in the seek direction counts). An interrupted or clamped seek is not a landing.
+- **Before the first keyframe.** Some sources start mid-GOP, so their first keyframe comes after their first timestamp. A target in that gap, a seek to 0 among them, goes to AVPlayer as the start of the item and lands on that first keyframe (AE#1117).
 - **Software host, AV1 decoded by dav1d.** The seek lands on the keyframe nearest the target, within 10 s (and within half the seek's own distance), and never on the far side of the playhead. The candidates are the keyframes the packet cache retains or the container's index lists. `.landed` reports that keyframe's position. Without such a keyframe at or after the target, the seek stays exact ([formats › Containers and codecs](formats.md#containers-and-codecs)).
 - **`seek(to:exact: true)`** lands exactly on the target on that software AV1 route too, for a chapter mark or the end of an intro. It costs decoding from the keyframe before the target up to it. Every other route is exact either way. A seek stashed during load keeps the flag.
 
@@ -1463,6 +1476,7 @@ What each setting reads over HTTP, measured: [measurements.md › Subtitle offse
 | Symbol | Notes |
 | --- | --- |
 | `$nativeSubtitleTracks`, `setNativeSubtitleSelected(track:markerOnly:)` | The WebVTT renditions declared by `prepareNativeSubtitles`, for PiP / AirPlay / external display. nil deselects. `markerOnly: true` ticks the track in AVKit's menu but serves it empty, for a host that draws the track itself ([formats](formats.md#showing-the-hosts-pick-in-avkits-menu-markeronly)). |
+| `$nativeSubtitleSelectionState` | Where the last native select stands, as a `NativeSubtitleSelectionState`: `idle`, `preparing(ordinal:)`, `selected(ordinal:)` or `refused(ordinal:)`. For a host that follows AVKit's subtitle menu: treat an empty legible selection as Off only while `emptySelectionMeansOff` is true ([formats](formats.md#following-avkits-menu-the-selection-state)). |
 | `$nativeSubtitleDefaultOrdinal` | The rendition marked `DEFAULT=YES`, resolved from `nativeSubtitlePreferredLanguages`. A programmatic legible selection only renders if it is the default, so select **this** ordinal. |
 | `$nativeSubtitleRenditionAvailable` | At least one cue exists for the native track. Gate the AVMediaSelection picker on it. |
 | `$nativeSubtitleRenditionsServed` | Whether the served playlist is the master. Only a reload signal and a diagnostic: whether a legible rendition reaches a wired external display is up to AVKit and cannot be observed from here. |
@@ -1822,6 +1836,8 @@ If you need it, say so on the tracker instead of working around it.
 | Symbol | Notes |
 | --- | --- |
 | `videoGravity` | Fill mode of whichever layer is mounted (`AVPlayerLayer` or the software display layer). Settable; this is the aspect-fit / aspect-fill control. |
+| `setFillPictureArea(_:animated:)`, `fillPictureArea` | Zooms the picture so a part of it covers the bound view: the fill for a film whose black bars are painted into the frame. See [Filling past bars in the picture](#filling-past-bars-in-the-picture). |
+| `PictureFillGeometry` | The zoom as plain math, for a host that renders through AVKit or lays overlays out against the zoomed picture. Same section. |
 | `AetherStillView`, `bindStillView(_:)`, `unbindStillView(_:)` | Holds the outgoing picture across the item swap of an audio switch, for a host that renders the native path through AVKit rather than `AetherPlayerView`. See [Held pictures across an audio switch](#held-pictures-across-an-audio-switch). An `AetherStillView` is also the surface for `holdOutgoingPicture(on:)`. |
 | `heldPictureFrameWaitSeconds` | The longest a native audio switch waits for the outgoing frame it holds. Default 0.5 s. See [Held pictures across an audio switch](#held-pictures-across-an-audio-switch). |
 | `holdOutgoingPicture(on:)`, `releaseOutgoingPicture()` | Holds the outgoing picture on an `AetherStillView` the host places, across the host's own next `load()`, until the host releases it. For an episode change that shrinks and fades the old picture. See [Held pictures across an episode change](#held-pictures-across-an-episode-change). |
@@ -1844,6 +1860,31 @@ If you need it, say so on the tracker instead of working around it.
 3. **`presentationAxisMap`.** Cue times and `sourceTime` live on the source axis; `AVPlayerItem.currentTime()` lives on the item axis. They differ by the producer shift.
    - The property itself is never nil. Its three conversions return nil, not a guess, where no seam covers the position.
    - A host or test can also build its own: `init(seams:)`, `anchored(shiftSeconds:)` (one shift covering everything), `appendSeam(shiftSeconds:activatingAtItemSeconds:)`, and `maxSeams` (64; older seams are dropped beyond that).
+
+### Filling past bars in the picture
+
+`setFillPictureArea(_:animated:)` makes a chosen part of the picture cover the bound `AetherPlayerView`. Use it for a 2.39 film delivered as a 16:9 file with the bars painted in. `.resizeAspectFill` finds nothing to crop there, because the raster already matches the screen. nil turns it off and `videoGravity` applies again.
+
+- **The area** is normalized to the frame, 0...1 with the origin top-left. It is usually a `PictureArea.rect` from [Finding the picture area](#finding-the-picture-area). The full frame `(0, 0, 1, 1)` gives exactly what aspect fill gives.
+- **How it draws.** While an area is set, the engine's layers lay out aspect-fit and the view zooms them with one sublayer transform. That moves the video, the Dolby Vision FEL overlay and a held still together. The view clips the overflow. The native plane is read off `AVPlayerLayer.videoRect`, the software one off `softwareDisplaySize`, and both are followed as they change.
+- **Picture in Picture** turns the zoom off while a PiP fit shapes the layer, because the system window copies the layer's own geometry.
+- **`animated: true`** eases the change over 0.35 s. Use it when a result arrives mid-playback and nothing should jump.
+- **It outlives a load**, like `videoGravity`. A host clears or replaces it on an item switch, or the next title inherits the zoom.
+- **While the picture size is unknown** (a held still across a rebuild, a reused native item before its first frame), the zoom stays as it was instead of dropping to the letterboxed picture.
+
+`PictureFillGeometry` is the same zoom as plain functions, all top-left based:
+
+- `coverTransform(presentationSize:area:bounds:)` and `coverTransform(plane:area:bounds:)` give the scale about the centre of `bounds` that makes the area cover it.
+- `planeRect(presentationSize:area:bounds:)` says where the whole picture lands afterwards. A host lays bitmap subtitles out against it.
+- `changesPicture(presentationSize:area:bounds:)` is false when the area already covers the screen, so a host can grey out its control.
+- `sublayerTransform(_:bounds:anchorPoint:yUp:)` re-expresses the transform for a layer with another anchor, or a y-up macOS backing layer.
+
+A host that renders the native path through `AVPlayerViewController` applies `coverTransform` to AVKit's own `AVPlayerLayer`. The engine's property does not reach that layer.
+
+```swift
+engine.setFillPictureArea(area.rect, animated: true)   // zoom past the bars
+engine.setFillPictureArea(nil)                          // back to videoGravity
+```
 
 ### Held pictures across an audio switch
 
@@ -2285,6 +2326,36 @@ A certificate the host does not accept still reaches the host as `PlaybackErrorK
 - `status`: 0 unknown, 1 ready, 2 failed
 
 It is async and read off the main actor; nil when no native item is mounted. The engine's published clock is `item + playlistShiftSeconds`. On a live source whose encoder clock is hours in, the two are thousands of seconds apart in a healthy session, so quote both or neither.
+
+`thumbnailOutcome(at:maxWidth:)` returns the same still as a `StillOutcome`: `.image`, `.yielded` when the request stood back (a starved pipeline, a cancel or a newer request, all worth repeating), or `.unavailable`. `FrameExtractor` conforms to `StillSource`, the one-method protocol a scanner samples through.
+
+A session-coupled extractor (`makeFrameExtractor()`, `makeFrameExtractor(url:httpHeaders:)`) yields on every playback path. Earlier releases armed the gate only for the native loopback session. A remote HLS transcode and the software host read stills unthrottled, and on a transcode that is the line already too thin for the original file. The native paths measure health by the forward buffer. The software path counts a paused tick as healthy, since a paused pipeline cannot starve. A playing tick is healthy while the decoded cushion is not empty, the reader has at least 4 MB fetched ahead of the demuxer (when it has a reader), and the host is not rebuffering.
+
+Two cases differ. A live session skips the 4 MB rule, because near the edge the reader only holds what the origin has sent so far. A tick during a seek or a load gives no verdict, so the healthy run keeps counting and previews come back right after the seek.
+
+### Finding the picture area
+
+`PictureAreaScanner` learns where the picture sits inside the frame, for a film whose black bars are painted into the raster. It samples keyframes through any `StillSource` and returns a `PictureArea`: a normalized `rect`, the cinema ratio it snapped to (`snappedRatio`), and `isFullFrame`.
+
+```swift
+let frames = engine.makeFrameExtractor(url: url)          // a second extractor, not the scrub one
+let scanner = PictureAreaScanner(source: frames, duration: duration,
+                                 displayAspect: presented.width / presented.height,
+                                 seed: cachedArea)
+let first = await scanner.firstPass()                     // nil: too few usable frames yet
+// later, every few seconds while playing:
+if let wider = await scanner.advance(playhead: now) { engine.setFillPictureArea(wider.rect, animated: true) }
+```
+
+- **First pass.** Twelve samples from 10 % to 90 % of the runtime. Samples that yielded are retried every 2 s until the task is cancelled.
+- **Call order.** Start `advance(playhead:)` only after `firstPass()` returned. The actor would interleave the two, which only duplicates readings, but the look-ahead is meant to build on the first pass.
+- **Look-ahead.** `advance(playhead:)` samples one point of a 30 s grid inside the 180 s ahead of the playhead. The area only grows, so a zoom built on it only shrinks, and it shrinks before a wider passage (an IMAX sequence) is on screen. It stops once the area is the full frame.
+- **Conservative by design.** A mostly dark frame is dropped, never read as bars. Frames combine by union. Burned-in text in a bar counts as picture. Fewer than five usable frames give no answer.
+- **Snapping** uses `displayAspect`, the frame's presented aspect with the pixel aspect applied. An anamorphic DVD then snaps against the shape it is shown at. The ratios are 4:3, 1.66, 1.78, 1.85, 2.00, 2.20, 2.35, 2.39 and 2.40, within 2 %.
+- **Use a second extractor.** A `FrameExtractor` cancels its in-flight decode on every new request, so sharing the scrub-preview one would cost the user previews.
+- **Logs.** Each first pass and each change writes one `[PictureArea]` line (samples, usable frames, rect, ratio).
+
+`PictureAreaDetector` exposes the per-frame reading (`reading(of:)`) and the union (`combine(_:displayAspect:)`) on their own, with its thresholds as static constants.
 
 ### Live telemetry
 
@@ -2766,8 +2837,10 @@ Declares an origin that fakes its range answers: one long-lived unranged GET, no
 **What the host must do.** A host that needs a position this session cannot reach reopens the source (an IPTV archive at a shifted start) or tells the user. An audio switch is a fresh `load` at the position with `audioSourceStreamIndex`.
 
 - **The session plays from the start**, so a `startPosition` given to `load()` is not honoured.
+- **The engine seeks to 0 by itself once the item is ready.** AVPlayer treats the growing append playlist as an EVENT playlist and would otherwise start a few seconds behind its edge. On an autostarting load the seek waits for `.loading` to end and logs `replaying seek stashed during load to 0.00s (#178)`, the same line a host seek stashed during the load prints. It is not one, and the host has nothing to do about it.
 - **Seeking outside what the session holds is unavailable.** On the loopback route, a target inside the `$residentRanges` span that reaches the producer's current end (the last span) lands from the segment cache. Any other target, and every seek on the software host, is rejected as `.sourceNotSeekable`; the host re-requests the archive at a shifted start (AE#958). `canSeek` stays false, so a host offering in-cache seeks checks `residentRanges` itself.
 - **`selectAudioTrack` is ignored**, because it could only reopen at byte 0.
+- **A seek is never repaired with a restart.** Elsewhere a seek into a segment without a keyframe in reach re-cuts that segment first (AE#412). That re-cut is a restart, which this session does not have, so the seek goes out as asked and AVPlayer starts on the next keyframe (AE#1117).
 - The first append playlist waits for more media than AVPlayer's first reload interval (one `TARGETDURATION`), at most 2 s past the first segment.
 - An AirPlay hop on such a session moves the item onto the LAN address instead of reopening the source, since a reopen could only start again from byte 0.
 
@@ -2779,6 +2852,26 @@ Declares an origin that fakes its range answers: one long-lived unranged GET, no
 - Without a duration it stays on the software path.
 
 **Caught when undeclared.** An undeclared origin that fakes ranges is caught at the first ranged reconnect that starts inside bytes the reader already holds: it asks for 4 KB early and compares them. The session fails as `.sourceFabricatesRanges` before any of that body is played (AE#958).
+
+#### `timelineOrigin`
+
+The item second a remote HLS stream's first segment shows. Set it when a server restarts a remux at a resume point and lists only what follows, numbering it from zero (Silo's `timeline_offset_seconds`). The engine then presents the stream on the item's timeline, so the host reads item time everywhere and maps nothing:
+
+- AVPlayer's own time and duration, and with them AVKit's Now Playing (elapsed time, length, scrubbing in Control Center).
+- `currentTime`, `sourceTime`, `duration`, `startPosition` and `seek(to:)`.
+- External sidecar cues, which are timed on the item.
+
+**How.** The load always puts the local relay in front of the origin, and every media playlist it serves starts with `#EXT-X-GAP` entries that cover `0..<origin`. AVPlayer never fetches those, and it counts the item from the playlist's first entry, not from the segments' timestamps. A playlist that is finished when the load opens it reads `origin + stream` as its duration. One AVPlayer opened while it still grew (`EVENT`, no `EXT-X-ENDLIST`) keeps no duration for the whole session, even after the end arrives (measured on macOS 27: `item.duration` stays indefinite, only `seekableTimeRanges` grows), so `duration` stays 0 there and AVKit shows no length.
+
+**Seeks before the origin.** That part of the item is not in the stream. A `seek(to:)` there is not performed: the engine sends the target on `timelineGapSeek`, `seekEvents` reports it as `.rejected(.beforeTimelineOrigin)`, and playback stays where it was. A jump there that the engine did not make (AVKit's transport, Control Center, the lock screen) is reported the same way once the scrub has settled for 0.3 s, with where it ended, and AVPlayer waits paused in the gap meanwhile. The host reopens the stream at the target. A target less than 0.05 s before the origin lands on the origin, and so does a `startPosition` before it.
+
+**Rules.**
+
+- Needs `nativeRemoteHLS`, a URL and a VOD source. Otherwise the load throws `AetherEngineError.timelineOriginNeedsRemoteHLS` before it touches the running session. A live window slides, and the gap entries would take numbers real segments held a refresh earlier.
+- An HLS stream in MPEG-TS stays on the bypass too: the finite-TS ingest reroute (AE#268, AE#990) is skipped, since only the bypass carries the gap.
+- If the relay cannot start, the load throws `AetherEngineError.timelineOriginRelayUnavailable` rather than play on the stream's own clock.
+- nil, zero, negative and non-finite values mean no origin, and such a load is exactly what it was before.
+- A load-identity field: `reloadAtCurrentPosition(applying:)` refuses a change. A reopen at another point is a new `load` with that point's origin.
 
 #### `skipsContainerAttachments`
 
@@ -3252,6 +3345,7 @@ So correcting it through `reloadAtCurrentPosition(applying:)` does nothing. Call
 | `SubtitleRecognizedText` | `lines` (each a `Line` with `text`, `confidence` 0 to 1, and a `boundingBox` normalized to the picture with a top-left origin), `language` (the pin used, nil when unpinned), `level` (`.accurate` or `.fast`), plus a `text` convenience joining the lines. See [formats.md › Bitmap cues as text](formats.md#bitmap-cues-as-text-ae1114). |
 | `ExternalSubtitleTrack` | `url`, `name`, `language`, `isForced`, `isHearingImpaired`, `isDefault`, `httpHeaders` (nil inherits `LoadOptions.httpHeaders` for a same-origin URL only, see [External subtitle request headers](#external-subtitle-request-headers)), `formatHint` for URLs whose path hides the format, and `sourceStreamIndex` for a container holding several subtitle streams. That index addresses the container at `url`, not the played media. |
 | `NativeSubtitleTrack` | `ordinal`, `language`, `displayName`, plus `sameLanguageRank(of:in:)` for telling same-language options apart (eng Full against eng SDH). |
+| `NativeSubtitleSelectionState` | `idle`, `preparing(ordinal:)`, `selected(ordinal:)`, `refused(ordinal:)`, plus `ordinal` and `emptySelectionMeansOff`. Published by `nativeSubtitleSelectionState`. |
 | `RecordingState` | `.idle`, `.recording(RecordingProgress)`, `.ended(RecordingEndReason)`, `.failed(RecordingFailure)`. What the session's live recording is doing. |
 | `RecordingProgress` | `url`, `startedAt`, `bytesWritten`, `durationSeconds`. Republished at 1 Hz while recording. |
 | `RecordingEndReason` | `.stoppedByHost`, `.sourceReset`, `.sessionEnded`. Why a recording stopped without failing; the file is closed and playable in every case. |
@@ -3339,6 +3433,7 @@ These are public for the CLI, the test suite, or a diagnostic overlay, and are o
   | `armDolbyVisionPinTest` / `dolbyVisionPinIsArmed` / `dolbyVisionPinIsActive` | `play --dv-pin` | `DEBUG` builds with the `DualLayerDolbyVision` trait only |
 
 - **AV1 Dolby Vision 10.1 switches**: `attachesAV1DolbyVisionRPU` (default on; off shows the route's HDR10 base layer for A/B viewing, from the next frame on) and `decodesAV1DolbyVisionInSoftware` (default off; on uses dav1d even where VideoToolbox decodes AV1, so a Mac reproduces the Apple TV route). Hosts set neither: the route has no host option ([formats › Dolby Vision signaling](formats.md#dolby-vision-signaling)).
+- **`usesHardwareAV1OnTVOS`** (default off): on lets tvOS use the hardware AV1 decoder again, for the native route and for Dolby Vision 10.1 on the software host. It exists to check a later tvOS on the Apple TV 4K (4th generation), where the native route shows a black picture on tvOS 27.0. No effect elsewhere. Applies to the next load ([formats › AV1](formats.md#av1), AE#1144).
 - **`convertsAV1FramesOnGPU`** (default on): off hands 10-bit AV1 back to `sws_scale` and lets dav1d apply the film grain, for CPU comparisons. Read when a decoder opens. Hosts never set it ([formats › Containers and codecs](formats.md#containers-and-codecs)).
 - **`snapsAV1SeeksToKeyframes`** (default on): off keeps every AV1 seek on the software host exact instead of landing it on the nearest keyframe, and keeps a cache hit on the keyframe before the last one, for comparisons. Read when a session opens its decoder. Hosts never set it ([Transport › `seek(to:)`](#transport)).
 
