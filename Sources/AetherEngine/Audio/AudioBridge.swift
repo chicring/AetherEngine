@@ -237,7 +237,7 @@ final class AudioBridge: @unchecked Sendable {
 
     /// The encoder this bridge actually opened, resolved from the mode AND the source's channel count.
     /// The route reads it for the master playlist's CODECS attribute and the pipeline label, and
-    /// `rebuildEncoderAfterEOFDrain` reopens exactly this one: re-deriving from the mode a second time
+    /// `rebuildEncoder(afterEOFDrain:)` reopens exactly this one: re-deriving from the mode a second time
     /// would name EAC3 for a stereo source the bridge encoded as FLAC. Assigned once during init, before
     /// the encoder context exists.
     private(set) var outputCodecID: AVCodecID = AV_CODEC_ID_NONE
@@ -306,6 +306,20 @@ final class AudioBridge: @unchecked Sendable {
     /// twenty minutes.
     private var lastPacketSource: SourcePosition?
 
+    /// AE#1268: packets that went into the decoder and gave no audio, counted since the last packet
+    /// whose audio reached the FIFO (rejected, skipped like TrueHD's "Stream parameters not seen", or
+    /// dropped before the FIFO). Only behind such packets does a short jump count as lost audio;
+    /// without them it is timestamp jitter.
+    private var silentPacketsSinceDecode = 0
+    /// Short decoder skips filled so far, for the log's running total.
+    private var decoderSkipFills = 0
+    private var decoderSkipFilledSeconds = 0.0
+
+    /// AE#1268: the smallest decoder skip the bridge fills. Matroska stores times to the millisecond,
+    /// so a TrueHD track (1/1200 s units) steps 0, 1 or 2 ms between packets; the skips reported
+    /// were 11 to 103 ms.
+    static let decoderSkipMinimumSeconds = 0.005
+
     /// The longest gap the bridge fills. The whole fill passes through the FIFO and comes back from one
     /// `feed`, so it stays far below the stream-copy cap (`AudioTailPadding.maxFillSeconds`, ten
     /// minutes): 30 s of 8-channel 24-bit PCM is 35 MB. The longest damaged stretch measured was 7.3 s.
@@ -322,7 +336,7 @@ final class AudioBridge: @unchecked Sendable {
 
     /// Latched by flush(): avcodec_send_frame(enc, nil) leaves the encoder in a terminal draining state that
     /// avcodec_flush_buffers cannot clear (ac3/flac lack AV_CODEC_CAP_ENCODER_FLUSH). startSegment() rebuilds
-    /// the encoder context when this is set, so a producer restart into a finished session (seek after EOF)
+    /// the encoder context on every restart, so a producer restart into a finished session (seek after EOF)
     /// gets a working bridge again (#99 failure mode B: it otherwise emitted zero packets forever and the
     /// restarted muxer died on the unparsed dec3 box, "Cannot write moov atom before EAC3 packets parsed").
     private var drainedAtEOF = false
@@ -868,12 +882,13 @@ final class AudioBridge: @unchecked Sendable {
         opLock.lock()
         defer { opLock.unlock() }
         defer { publishLiveBytes() }
-        // A prior pump reached EOF and flush() drained the encoder into its terminal state; rebuild it
-        // before this restart feeds new frames (#99 failure mode B).
-        if drainedAtEOF {
-            rebuildEncoderAfterEOFDrain()
-            drainedAtEOF = false
-        }
+        // Every restart gets a fresh encoder. After an EOF drain the old one is in its terminal state
+        // (#99 failure mode B). Without one, ac3/eac3 still hold the pre-restart position: their
+        // AudioFrameQueue stamps the next packet with the OLD pts and 256 samples of lookahead stay
+        // behind, and neither supports avcodec_flush_buffers (no AV_CODEC_CAP_ENCODER_FLUSH). After a
+        // backward seek that packet routed to the old segment and parked the producer (AE#1265).
+        rebuildEncoder(afterEOFDrain: drainedAtEOF)
+        drainedAtEOF = false
         if let f = fifo {
             av_audio_fifo_reset(f)
         }
@@ -891,6 +906,7 @@ final class AudioBridge: @unchecked Sendable {
         rebaseFromNextSourcePTS = true
         consumedSource = nil
         lastPacketSource = nil
+        silentPacketsSinceDecode = 0
         filledGaps.removeAll()
     }
 
@@ -921,9 +937,15 @@ final class AudioBridge: @unchecked Sendable {
               srcTimeBase.den > 0, srcTimeBase.num > 0 else { return }
         let expected = consumed.expected(in: srcTimeBase)
         let tb = av_q2d(srcTimeBase)
-        if let last = lastPacketSource,
-           Double(packetPts &- last.expected(in: srcTimeBase)) * tb < HLSSegmentProducer.audioHoleThresholdSeconds {
-            return
+        if let last = lastPacketSource {
+            let jump = Double(packetPts &- last.expected(in: srcTimeBase)) * tb
+            if jump < HLSSegmentProducer.audioHoleThresholdSeconds {
+                if silentPacketsSinceDecode > 0, jump >= Self.decoderSkipMinimumSeconds {
+                    fillDecoderSkip(seconds: jump, at: Double(packetPts) * tb, enc: enc, fifo: fifo,
+                                    results: &results)
+                }
+                return
+            }
         }
         guard let span = HLSSegmentProducer.audioHoleSpan(writtenEnd: expected, nextDts: packetPts,
                                                           timeBase: srcTimeBase) else {
@@ -953,6 +975,36 @@ final class AudioBridge: @unchecked Sendable {
             + "filled with \(samples) silent samples",
             category: .session
         )
+    }
+
+    /// AE#1268: a stretch the decoder skipped while its packets ran on, too short for a hole. Filled to
+    /// the sample, like `SpatialAudioBridge` does on the object path, because sixteen such skips put a
+    /// film's sound 1.06 s ahead of the picture. Not handed to the producer's damaged-stretch check:
+    /// no packet was lost, the video has nothing to match it with. `consumedSource` moves on by the
+    /// fill, so a hole after it is not measured as including it.
+    private func fillDecoderSkip(seconds: Double, at time: Double, enc: UnsafeMutablePointer<AVCodecContext>,
+                                 fifo: OpaquePointer, results: inout [UnsafeMutablePointer<AVPacket>]) {
+        let rate = enc.pointee.sample_rate
+        guard rate > 0 else { return }
+        let samples = Int((seconds * Double(rate)).rounded())
+        guard samples > 0 else { return }
+        pushSilence(samples: samples, enc: enc, fifo: fifo, results: &results)
+        if let consumedRate = consumedSource?.rate, consumedRate > 0 {
+            let consumed = Int32((seconds * Double(consumedRate)).rounded())
+            consumedSource?.advance(samples: consumed, rate: consumedRate, timeBase: srcTimeBase)
+        }
+        decoderSkipFills += 1
+        decoderSkipFilledSeconds += seconds
+        // A track that skips constantly would log every packet; the first ten and every hundredth.
+        if decoderSkipFills <= 10 || decoderSkipFills % 100 == 0 {
+            EngineLog.emit(
+                "[AudioBridge] AE#1268 decoder skipped \(String(format: "%.0f", seconds * 1000)) ms before "
+                + "\(String(format: "%.3f", time))s (\(silentPacketsSinceDecode) packets without audio), "
+                + "filled with \(samples) silent samples; \(decoderSkipFills) skips, "
+                + "\(String(format: "%.0f", decoderSkipFilledSeconds * 1000)) ms in all",
+                category: .session
+            )
+        }
     }
 
     /// Silence into the FIFO in the encoder's format. Through the shaping graph when one runs, so the
@@ -1073,19 +1125,19 @@ final class AudioBridge: @unchecked Sendable {
         )
     }
 
-    /// Replace the EOF-drained encoder with a freshly opened one of identical configuration. The muxer holds
+    /// Replace the encoder with a freshly opened one of identical configuration. The muxer holds
     /// the `encoderCodecpar` POINTER from session setup, so the codecpar is refreshed in place, never
-    /// reallocated. On any failure the old context stays; the next feed() then throws loudly instead of
-    /// silently emitting nothing. Runs under opLock (callers hold it).
-    private func rebuildEncoderAfterEOFDrain() {
-        // PCM packing keeps no state, so an EOF drain leaves nothing to rebuild.
+    /// reallocated. On any failure the old context stays; after an EOF drain the next feed() then throws
+    /// loudly instead of silently emitting nothing. Runs under opLock (callers hold it).
+    private func rebuildEncoder(afterEOFDrain: Bool) {
+        // PCM packing keeps no state, so there is nothing to rebuild.
         guard outputCodecID != Self.pcmOutputCodecID, let oldEnc = encoderCtx else { return }
         let encoderCodecID: AVCodecID = outputCodecID
         guard let encCodec = avcodec_find_encoder(encoderCodecID),
               let enc = avcodec_alloc_context3(encCodec) else {
             EngineLog.emit(
-                "[AudioBridge] WARNING: encoder rebuild after EOF drain failed (alloc); "
-                + "subsequent feeds will fail",
+                "[AudioBridge] WARNING: encoder rebuild on restart failed (alloc)"
+                + (afterEOFDrain ? "; subsequent feeds will fail" : "; keeping the old encoder"),
                 category: .session
             )
             return
@@ -1100,8 +1152,8 @@ final class AudioBridge: @unchecked Sendable {
             var tmp: UnsafeMutablePointer<AVCodecContext>? = enc
             avcodec_free_context(&tmp)
             EngineLog.emit(
-                "[AudioBridge] WARNING: encoder rebuild after EOF drain failed (open); "
-                + "subsequent feeds will fail",
+                "[AudioBridge] WARNING: encoder rebuild on restart failed (open)"
+                + (afterEOFDrain ? "; subsequent feeds will fail" : "; keeping the old encoder"),
                 category: .session
             )
             return
@@ -1111,10 +1163,12 @@ final class AudioBridge: @unchecked Sendable {
         if let cp = encoderCodecpar {
             _ = avcodec_parameters_from_context(cp, enc)
         }
-        EngineLog.emit(
-            "[AudioBridge] encoder rebuilt after EOF drain (producer restart into a finished session)",
-            category: .session
-        )
+        if afterEOFDrain {
+            EngineLog.emit(
+                "[AudioBridge] encoder rebuilt after EOF drain (producer restart into a finished session)",
+                category: .session
+            )
+        }
     }
 
     private func cleanup() {
@@ -1175,6 +1229,9 @@ final class AudioBridge: @unchecked Sendable {
 
         // AE#1208: only the first frame a packet decodes to can be compared with the packet's time.
         var firstFrameOfPacket = true
+        // This packet's own frames started coming (none from an EAGAIN drain), and one reached the FIFO.
+        var packetHadFrame = false
+        var packetDecoded = false
 
         // Drain every decodable frame into the FIFO. The PTS rebase fires on the first frame after a segment
         // boundary so FLAC timestamps track the source rather than drifting on FIFO leftover (uses packetPts, not sf.pts).
@@ -1216,6 +1273,7 @@ final class AudioBridge: @unchecked Sendable {
                 } else if firstFrameOfPacket {
                     fillSourceGapIfNeeded(before: packetPts, enc: enc, fifo: fifoPtr, results: &results)
                 }
+                if firstFrameOfPacket { packetHadFrame = true }
                 if firstFrameOfPacket, packetPts != Self.avNoPTS {
                     lastPacketSource = SourcePosition(pts: packetPts, rate: sf.pointee.sample_rate)
                 }
@@ -1228,6 +1286,12 @@ final class AudioBridge: @unchecked Sendable {
                 if stats.framesDroppedBeforeFIFO == droppedBefore {
                     consumedSource?.advance(samples: frameSamples, rate: frameRate, timeBase: srcTimeBase)
                     lastPacketSource?.advance(samples: frameSamples, rate: frameRate, timeBase: srcTimeBase)
+                    if packetHadFrame {
+                        packetDecoded = true
+                        // A packet without a time cannot anchor the next comparison, so the silent
+                        // packets before it are still waiting for one that can.
+                        if packetPts != Self.avNoPTS { silentPacketsSinceDecode = 0 }
+                    }
                 }
             }
         }
@@ -1244,6 +1308,7 @@ final class AudioBridge: @unchecked Sendable {
                 sendRet = avcodec_send_packet(dec, pkt)
             }
             if sendRet == FFmpegErr.invalidData || sendRet == FFmpegErr.einval {
+                silentPacketsSinceDecode += 1
                 stats.packetsRejected += 1
                 stats.lastDecodeErrorCode = sendRet
                 // Skippable single-packet rejections, decoder stays usable for the next packet:
@@ -1260,6 +1325,7 @@ final class AudioBridge: @unchecked Sendable {
                 throw AudioBridgeError.sendPacketFailed(code: sendRet)
             }
             try receiveDecodedFrames()
+            if !packetDecoded { silentPacketsSinceDecode += 1 }
         }
 
         try decodeOnePacket(packet)

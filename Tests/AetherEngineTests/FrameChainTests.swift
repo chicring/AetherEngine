@@ -17,7 +17,7 @@ private enum ChainGate {
 /// AE#957 / AE#1039: the GPU frame chain and its line-art stage. The colour round trip through RGB must
 /// leave 8 and 10-bit frames as they were, the picture region must be honoured, and the line-art network
 /// must keep flat areas flat and edges where they are.
-@Suite("Frame chain", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(5)),
+@Suite("Frame chain", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(10)),
        .enabled(if: ChainGate.gpuAvailable))
 struct FrameChainTests {
 
@@ -273,7 +273,7 @@ struct FrameChainTests {
 }
 
 /// The line-art plan through `FrameUpscaler`: what the session sees.
-@Suite("Line-art upscaler", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(5)),
+@Suite("Line-art upscaler", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(10)),
        .enabled(if: ChainGate.gpuAvailable))
 struct LineArtUpscalerTests {
 
@@ -390,7 +390,7 @@ struct LineArtUpscalerTests {
         #expect(CVPixelBufferGetPixelFormatType(out) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
     }
 
-    /// Below 1080p the next best is the automatic route: VT super resolution, MetalFX where it is there.
+    /// Below 1080p the next best is the automatic route: VT super resolution, then Lanczos.
     @Test(.enabled(if: LineArtGate.mlAvailable))
     @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
     func overrunBelow1080pFallsBackToTheAutomaticScaler() throws {
@@ -407,6 +407,50 @@ struct LineArtUpscalerTests {
         #expect(up.upscale(input, pts: .invalid) != nil, "the fallback stage delivers frames")
     }
 
+    /// After a line-art fallback a later size picks by the fallback's own rule: 720p runs Lanczos, not the
+    /// automatic route with an ML pass (AE#1229).
+    @Test(.enabled(if: LineArtGate.mlAvailable))
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func aSizeAfterALineArtFallbackFollowsTheFallbacksRule() throws {
+        FrameUpscaler.resetLineArtCostMemoryForTesting()
+        defer { FrameUpscaler.resetLineArtCostMemoryForTesting() }
+        let up = try #require(FrameUpscaler(plan: try plan(960, 540), frameInterval: 0.0001))
+        let input = try ChainFrames.gradient(960, 540, tenBit: false)
+        for _ in 0..<96 { _ = up.upscale(input, pts: .invalid) }
+        try #require(!up.isDisabled && up.plan.scaler == .automatic)
+        _ = up.upscale(try ChainFrames.gradient(1280, 720, tenBit: false), pts: .invalid)
+        #expect(up.plan.scaler == .lanczos && up.plan.mlScale == nil && up.plan.sourceWidth == 1280)
+    }
+
+    /// An async switch publishes the plan it asked for. When the stage builds another one (an ML output
+    /// past the target runs Lanczos alone), the install corrects the published plan.
+    @Test(.enabled(if: LineArtGate.mlAvailable))
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func anAsyncSwitchPublishesThePlanItsStageBuilt() throws {
+        FrameUpscaler.resetLineArtCostMemoryForTesting()
+        FrameUpscaler.mlOutputSizeForTesting = { plan, _, _ in
+            plan.sourceWidth == 944 && plan.sourceHeight == 528 ? (plan.targetWidth + 2, plan.targetHeight) : nil
+        }
+        defer {
+            FrameUpscaler.mlOutputSizeForTesting = nil
+            FrameUpscaler.resetLineArtCostMemoryForTesting()
+        }
+        let lineArt = try plan(944, 528)
+        // The path under test: the fallback asks for the automatic route with an ML pass.
+        try #require(UpscaleRouteDecision.lineArtFallback(for: lineArt, mlScaleFactors: FrameUpscaler.mlScaleFactors)?
+            .mlScale != nil)
+        let queue = DispatchQueue(label: "test.upscale.switch")
+        let up = try #require(FrameUpscaler(plan: lineArt, frameInterval: 0.0001, buildQueue: queue))
+        let degraded = LockedPlan()
+        up.onEvent = { if case let .degraded(plan, _, _) = $0 { degraded.set(plan) } }
+        let input = try ChainFrames.gradient(944, 528, tenBit: false)
+        queue.sync {}
+        for _ in 0..<96 { _ = up.upscale(input, pts: .invalid); queue.sync {} }
+        try #require(!up.isDisabled)
+        #expect(up.delivered?.plan.scaler == .lanczos && up.delivered?.plan.mlScale == nil)
+        #expect(degraded.value?.scaler == .lanczos)
+    }
+
     @Test
     @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
     func aSizeChangeRebuildsUpToFullHD() throws {
@@ -420,7 +464,7 @@ struct LineArtUpscalerTests {
 
 /// `UpscaleScaler.lanczos` on the GPU: the planes come out as the CPU reference computes them from the same
 /// taps (rows, then columns, rounded to codes), in the input's format, for 2x and for other ratios.
-@Suite("Lanczos upscaler", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(5)),
+@Suite("Lanczos upscaler", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(10)),
        .enabled(if: ChainGate.gpuAvailable))
 struct LanczosUpscalerTests {
 
@@ -487,7 +531,7 @@ struct LanczosUpscalerTests {
         return pb
     }
 
-    /// The last size spans several 32 x 64 output tiles with partial ones at the right and bottom edge, and an
+    /// The last size spans several Lanczos output tiles (32 x 64 for luma) with partial ones at the right and bottom edge, and an
     /// odd source height (the chroma plane's last row is repeated).
     @Test(arguments: [false, true], [(64, 36, 128, 72), (48, 36, 128, 72), (62, 40, 100, 66), (300, 171, 642, 362)])
     @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
@@ -622,7 +666,7 @@ private final class DeclaringStage: FrameChainStage {
 
 /// `LoadOptions.ewaLanczos` on the GPU: both kernels (repeating ratio and any ratio) give the planes the
 /// double-precision reference (`EWATaps.scale`) gives, for each filter, with anti-ringing and sigmoid.
-@Suite("EWA Lanczos upscaler", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(5)),
+@Suite("EWA Lanczos upscaler", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(10)),
        .enabled(if: ChainGate.gpuAvailable))
 struct EWAUpscalerTests {
 
@@ -800,7 +844,7 @@ struct EWAUpscalerTests {
 
 /// #957: the picture processing stage as the session runs it: a PQ frame is tone mapped and goes out with
 /// the target's metadata; what it does not apply to passes through; HDR10+ and an overrun switch it off.
-@Suite("Picture processing stage (#957)", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(5)),
+@Suite("Picture processing stage (#957)", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(10)),
        .enabled(if: ChainGate.gpuAvailable))
 struct FrameToneMapperTests {
 

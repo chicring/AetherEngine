@@ -595,9 +595,44 @@ Measured on an Apple TV 4K (A12, tvOS 27.2.1) on 2026-11-15 with `AetherEngine.r
 
 - The stage's budget is 90% of the frame interval: 37.5 ms at 23.976, 15.0 ms at 59.94. All three cases that ran fit 23.976; none fits 59.94.
 - VT super resolution reports support on the A12 (it offers 1.5x and 2x at 720p), then fails every pass with `VCPFrameSuperResolutionProcessor failed`, also after 10 s of retries. GitHub's macOS runner VMs behave the same way (`FrameUpscalerTests` gates its ML tests on a real pass).
-- Before the fix, playback of a 720p SDR clip with `upscalesLowResolutionVideo` failed three frames, switched the stage off and reloaded on the native path: no upscaling at all. Now the stage drops the ML pass and carries on with MetalFX alone ([architecture-software.md › Low-resolution upscaling](architecture-software.md#low-resolution-upscaling)). The same 20 s clip at 23.976 fps then played upscaled to the end, 0 dropped frames, at 28.9 to 30.3 ms per frame (26.2 to 27.6 ms GPU) over 48-frame windows.
+- Before the fix, playback of a 720p SDR clip with `upscalesLowResolutionVideo` failed three frames, switched the stage off and reloaded on the native path: no upscaling at all. The stage then dropped the ML pass and carried on with MetalFX alone, the scaler the automatic stage ran at the time; since 2026-12-12 it carries on with Lanczos-3 alone ([architecture-software.md › Low-resolution upscaling](architecture-software.md#low-resolution-upscaling)). The same 20 s clip at 23.976 fps then played upscaled to the end, 0 dropped frames, at 28.9 to 30.3 ms per frame (26.2 to 27.6 ms GPU) over 48-frame windows.
 - Playback costs half again what the bench measures (29.5 against 19.6 ms): the GPU lowers its clock under a regular load that leaves it idle part of each frame, as `FrameUpscaler.budgetFraction` describes.
 - The frame chain cases in the same run matched the earlier A12 numbers within 3%.
+
+### Hardware decode under the upscaler (Sodalite#276)
+
+Measured on an Apple TV 4K (A15, tvOS 27.2.1) on 2026-12-12 with Sodalite's Release build: a 1080p25 H.264 High film (12 Mbit/s, Matroska over the LAN) upscaled to 3840x2160 with Lanczos, 3.5 minutes per run, the engine's `cpuprobe` every 30 s. **Through VideoToolbox the app used 16 to 17% of one core, on libavcodec 69 to 73%.**
+
+| | libavcodec (5 threads) | VideoToolbox hwaccel |
+|---|---|---|
+| Whole app, share of one core | 69 to 73% | 16 to 17% |
+| H.264 decoder threads | 60 to 65% | none |
+| Upscale stage on the decoder's thread, per frame | 3.0 ms | 0.5 ms |
+| Upscale stage GPU time, per frame | 7.8 ms | 5.1 ms |
+
+- Both runs played without a dropped frame or a disabled stage. The budget at 25 fps is 36 ms, so on the A15 the CPU decode costs heat and power, not frames.
+- The upscaler's budget does not count the decode itself: `PipelinedFrameStage` starts its clock when the decoder hands the frame over. The decode still shares the decoder's thread with the stage, so it is the margin left for both together that grows.
+- Not measured: an A10X or A12, 50 or 60 fps, 2160p H.264. Those are where the CPU decode would run out first.
+
+### Pool copy under the upscaler
+
+Measured on a Mac (M1 Max, macOS 27.2.1) on 2026-12-13 with a local harness: H.264 High clips decoded with the VideoToolbox hwaccel and upscaled to 3840x2160 through `PipelinedFrameStage`, as fast as the decoder runs. The clips are the 13 public xiph.org 4K scenes, scaled to 1080p (10 Mbit/s) and 720p (5 Mbit/s), 312 frames at 24 fps. **Skipping the copy saved 1.1 ms per 720p frame and 1.6 to 1.7 ms per 1080p frame on the decoder's thread, and every delivered frame was byte-identical.**
+
+Current rule: [architecture-software.md › Hardware decode for H.264 and HEVC](architecture-software.md#hardware-decode-for-h264-and-hevc).
+
+| | The copy alone | Decoder thread per frame, copy | No copy |
+|---|---|---|---|
+| 720p, Lanczos | 1.15 ms | 5.22 ms | 4.14 ms (-21%) |
+| 720p, EWA Lanczos | 1.15 ms | 5.19 ms | 4.11 ms (-21%) |
+| 1080p, Lanczos | 1.82 ms | 6.92 ms | 5.34 ms (-23%) |
+| 1080p, EWA Lanczos | 1.82 ms | 6.98 ms | 5.28 ms (-24%) |
+
+- Per frame is the median of seven runs: the decode, the copy and the stage's encode, all on one thread. The copy alone is the median of 1000 `VTPixelTransferSession` calls on one NV12 buffer.
+- The copy is synchronous on that thread, so its whole time comes off it. AE#1112 measured the same copy at about 1.9 ms per 1080i output field on an M1, which suggests a fixed cost per call rather than one that scales with the GPU.
+- Every frame hashed the same with and without the copy (312 of 312 upscaled, Lanczos and EWA, both sizes). With the stage forced to pass every frame through, all 312 went out copied, none from FFmpeg's pool.
+- Heavier clips (testsrc2 with noise, 47 and 111 Mbit/s) saved the same 1.1 to 2.3 ms in absolute terms, a smaller share of a slower decode.
+- Interlaced frames keep the copy. A 1080i H.264 clip (200 fields through bwdif, upscaled) gave a different digest when the deinterlace graph's frames were handed over too, because FFmpeg's pool reuses a field's buffer for the next one. With the copy kept for them, the digest matches main's.
+- On an Apple TV 4K (A15, tvOS 27.2.1) on 2026-12-13, a 1080p H.264 episode played 22 minutes upscaled to 2160p (Lanczos) with seeks, no frozen picture and no lost frames. The copy's own time on the device was not measured, since no log line times it for progressive frames.
 
 ### Two frames in flight on the A12 (AE#957)
 
@@ -724,12 +759,33 @@ Line art on the same box and source size reads 20 to 22 ms of GPU at 24 fps. The
 |---|---|---|
 | One lane for luma, two for CbCr, still two passes | 0.37 ms | yes |
 | Plus two outputs per thread | 0.32 ms | yes |
-| Fused, 32 x 64 tile (shipped) | 0.24 ms | yes |
+| Fused, 32 x 64 tile (AE#1225, 7.79.1) | 0.24 ms | yes |
 | Luma and chroma dispatched concurrently | no gain | yes |
 
 - On an M1 (2026-12-07, `aetherctl bench`), the GPU median went from 1.90 to 1.05 ms per frame and the wall time from 2.38 to 1.43 ms.
-- Exact at 1916x1036, 1920x800, 1440x1080, 1919x1079 and 1281x721 sources, and a 2560x1440 target, 8 and 10-bit. Not one sample differs. `LanczosFusedKernelTests` keeps that check in the suite, for the 32 x 64 tile and the 32 x 32 tile that A8 and A10X GPUs take (16 KB of threadgroup memory).
+- Exact at 1916x1036, 1920x800, 1440x1080, 1919x1079 and 1281x721 sources, and a 2560x1440 target, 8 and 10-bit. Not one sample differs. `LanczosFusedKernelTests` keeps that check in the suite (since AE#1264 for the two-samples-per-thread kernels, below, which replaced the per-device tile height).
 - The saving is mostly memory traffic. The temp textures were 25 MB per frame written and read back at 3840 wide. An Apple TV has far less bandwidth than an M1 Max, so its gain may differ either way. Not measured there yet.
+
+**Two samples per thread.** Measured on 2026-12-12, M1 Max, macOS 27.2.1. Each thread of the fused kernels now computes two neighbouring output samples and writes them as one texel of a two-sample view of the output plane (`rg16Unorm` for luma, `rgba16Unorm` for CbCr, 8-bit alike). The output is the same bit for bit, and the GPU time falls by 25 to 31% on every geometry.
+
+| Source to target | Before, 10-bit | After, 10-bit | Before, 8-bit | After, 8-bit |
+|---|---|---|---|---|
+| 1920x1080 to 3840x2160 | 0.241 ms | 0.171 ms | 0.240 ms | 0.176 ms |
+| 1920x800 to 3840x1600 | 0.178 ms | 0.128 ms | 0.184 ms | 0.136 ms |
+| 1440x1080 to 2880x2160 | 0.185 ms | 0.131 ms | 0.188 ms | 0.139 ms |
+| 1280x720 to 1920x1080 | 0.080 ms | 0.058 ms | 0.081 ms | 0.061 ms |
+| 1920x1080 to 2560x1440 | 0.134 ms | 0.093 ms | 0.139 ms | 0.102 ms |
+| 2560x1440 to 3840x2160 | 0.273 ms | 0.190 ms | 0.500 ms (low clock) | 0.359 ms (low clock) |
+
+GPU median per frame, one frame per command buffer, 300 frames, both versions run in turns so a clock change hits both alike. A standalone harness compiled the engine's own shader source with the same options and ran it on IOSurface frames through a texture cache.
+
+- **Why it is faster.** A kernel that only writes the output took 0.102 ms at 1080p to 2160p, 42% of the whole. Luma wrote 16-bit texels at about 205 GB/s, CbCr 32-bit texels at about 330 GB/s. Writing two luma samples per texel cut the write-only floor to 0.065 ms. Two neighbours of an upscale start at the same source sample or the next one, so the row pass reads seven samples for two outputs instead of twelve.
+- **What did not help.** Sharing source samples through `simd_shuffle` doubled the time. Four samples per thread was slower than two (registers). Dropping the edge clamps in the tile interior, a reciprocal for the final division and other thread shapes saved 6% at most. Dispatching luma and CbCr concurrently saved 3%.
+- **Shape.** 16 x 16 threads for luma and 8 x 32 for CbCr, both tiles 8,960 bytes at 64 rows. A CbCr plane of odd width (a target width of 4n + 2) keeps one sample per thread.
+- **Tile heights.** The pair kernels take 64-row tiles. The one-sample CbCr kernel takes 32 rows on every GPU: at 64 rows it was 5 to 13% slower over five odd-width targets, 8 and 10-bit, and needed 17,920 bytes. Every tile now fits the 16 KB of A8 and A10X GPUs (8,960, 8,960 and 9,728 bytes), so they run the same kernels as every other GPU. Before, they took a 32-row tile for both kernels (0.248 ms at 1080p to 2160p on the M1 Max with that tile forced, against 0.172 now). Not timed on an A8 or A10X.
+- **Exact** against the previous kernels in the contributor's harness: 16 geometries (cropped and odd sizes included), three chroma sitings, 8 and 10-bit, noise with hard edges at codes 0 and 1023 and a real frame, on the M1 Max. In the suite, `LanczosFusedKernelTests` checks 8 geometries against the two-pass reference and covers both CbCr kernels.
+- **The output planes are bound as wider texels at half or a quarter of the width** (the same bytes per row). That view has only run on macOS so far. If a device refused it, the stage would fail its first frames and switch itself off (`[Upscale] disabled`), so frames would go out unscaled.
+- Not timed on an Apple TV.
 
 ### EWA Lanczos (`ewaLanczos`)
 
@@ -801,6 +857,14 @@ Measured on 2026-12-10, Apple M1 (7 GPU cores), macOS 27.2. **The answer first: 
 | A15: 720x480 | 29.5 ms | | 5.1 ms | 20.3 ms, any-ratio kernel |
 | A15: 1280x720 | 33.9 ms | 16.7 ms | 2.5 ms | 5.3 ms |
 | A15: 1920x1080 | | | 2.8 ms | 6.0 ms |
+
+**Lanczos finishes the SD plan since 2026-12-12.** The table above already holds the answer, so no new run was made:
+
+- After the ML pass the final scaler does not matter: on the 480p MPEG-2 frames ML then Lanczos-3 scored 49.26 and ML then MetalFX 49.23.
+- Without the ML pass Lanczos-3 matches MetalFX: 45.96 against 46.06 on MPEG-2, and 64.06 against 61.54 on clean 480p.
+- Lanczos-3 costs a fraction of MetalFX: 1.3 ms against 5.0 ms at 720p on the M1, 2.5 ms against 16.7 ms on the A15.
+
+So the automatic stage runs the ML pass, then Lanczos-3, and Lanczos-3 alone where the device offers no ML factor. It no longer needs MetalFX or tvOS 27.2. The A15 wall times of the automatic column were taken with MetalFX after the ML pass; the ML pass is most of them.
 
 ### Bed regression in a Debug build (AE#1106)
 

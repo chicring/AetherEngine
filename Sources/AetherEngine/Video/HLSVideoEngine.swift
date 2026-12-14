@@ -81,6 +81,15 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// From `LoadOptions.stereoPresentation`: how a 3D source is presented (`StereoVideoSignal.resolve`).
     let stereoPresentation: StereoPresentation
 
+    /// From `LoadOptions.declaredPictureArea` (AE#1260): what the host asked the inits to declare.
+    let declaredPictureArea: CGRect?
+
+    /// The aperture this session's inits declare, normalized to the frame, or nil when they declare
+    /// none (nothing asked, live, or `MP4SegmentMuxer.declaredApertureCrop` refused it). Written with
+    /// the video configuration, read by the engine on the main actor.
+    var declaredCleanAperture: CGRect? { declaredCleanApertureBox.withLock { $0 } }
+    private let declaredCleanApertureBox = OSAllocatedUnfairLock<CGRect?>(initialState: nil)
+
     /// Diagnostic lever for `aetherctl serve --stereo`: resolve the stereo signal as visionOS does on a
     /// system that presents 2D, so a Mac can serve a visionOS simulator or device what it would get.
     let stereoOnAnySystem: Bool
@@ -1031,7 +1040,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
     private let silentBridgeSurfaceLock = NSLock()
     private var silentBridgeFailureSurfaced = false
     /// Session-long FLAC bridge for codecs illegal in fMP4. Engine-owned (not producer-owned) so
-    /// encoder state survives producer restarts; `startSegment()` rebases PTS on each restart.
+    /// its configuration survives producer restarts; `startSegment()` reopens the encoder and rebases
+    /// PTS on each restart (AE#1265).
     var audioBridge: (any AudioTranscodingBridge)?
     var segmentPlan: [Segment] = []
 
@@ -1491,6 +1501,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         foldsDolbyVisionFEL: Bool = true,
         panelPresentsHDR: Bool = false,
         stereoPresentation: StereoPresentation = .automatic,
+        declaredPictureArea: CGRect? = nil,
         stereoOnAnySystem: Bool = false,
         isLiveSession: Bool = false,
         dvrWindowSeconds: Double? = nil,
@@ -1503,6 +1514,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         liveStartupGraceSeconds: TimeInterval? = nil,
         liveStartupSingleSegmentMinimumSeconds: TimeInterval? = nil,
         liveEdgeCushionSeconds: Double? = nil,
+        recordingLookbackSeconds: Double = 0,
         liveCutTargetSeconds: Double? = nil,
         blockingReloadOverride: Bool? = nil,
         liveCadenceObservation: (@Sendable () -> Double?)? = nil,
@@ -1584,6 +1596,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         self.foldsDolbyVisionFEL = foldsDolbyVisionFEL
         self.panelPresentsHDRFlag = OSAllocatedUnfairLock(initialState: panelPresentsHDR)
         self.stereoPresentation = stereoPresentation
+        self.declaredPictureArea = declaredPictureArea
         self.stereoOnAnySystem = stereoOnAnySystem
         self.isLiveSession = isLiveSession
         self.dvrWindowSeconds = dvrWindowSeconds
@@ -1591,6 +1604,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         self.liveStartupGraceSeconds = liveStartupGraceSeconds
         self.liveStartupSingleSegmentMinimumSeconds = liveStartupSingleSegmentMinimumSeconds
         self.liveEdgeCushionSeconds = LiveEdgePolicy.edgeCushion(liveEdgeCushionSeconds)
+        self.recordingLookbackSeconds = recordingLookbackSeconds
         // An explicit cut target keeps precedence for direct callers. Otherwise resolve the profile.
         let resolvedLiveCutTarget = liveCutTargetSeconds
             ?? Self.liveCutTargetSeconds(for: liveJoinProfile)
@@ -1672,6 +1686,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
     private let liveStartupSingleSegmentMinimumSeconds: TimeInterval?
     /// `LoadOptions.liveEdgeCushionSeconds`, validated.
     private let liveEdgeCushionSeconds: Double?
+    /// `LoadOptions.recordingLookbackSeconds` (AE#1257). Every live producer keeps its own ring.
+    private let recordingLookbackSeconds: Double
 
     /// Live segment cut target for this session, resolved from the host's `LiveJoinProfile` (AE#195).
     /// Drives the producer's keyframe cut, `LiveWindowSizing`, and (via the served TARGETDURATION floor)
@@ -1811,6 +1827,30 @@ public final class HLSVideoEngine: @unchecked Sendable {
     nonisolated static func felFoldIsUnseen(isTVOS: Bool, effectiveDvMode: Bool, servesAsProfile5: Bool,
                                            panelPresentsHDR: Bool) -> Bool {
         isTVOS && !effectiveDvMode && !servesAsProfile5 && panelPresentsHDR
+    }
+
+    /// AE#1260: the aperture the muxer will declare for `config`, normalized to the frame. Runs the
+    /// muxer's own rule on the same configuration, so the engine never reports a box the init lacks.
+    nonisolated static func declaredCleanAperture(for config: HLSSegmentProducer.StreamConfig) -> CGRect? {
+        guard config.declaredPictureArea != nil else { return nil }
+        let muxerConfig = MP4SegmentMuxer.VideoConfig(
+            codecpar: config.codecpar, timeBase: config.timeBase,
+            codecTagOverride: config.codecTagOverride, doviConfig: config.doviConfig,
+            colorOverride: config.colorOverride, extradataOverride: config.extradataOverride,
+            // The producer builds its muxer config with the default too (HLSSegmentProducer.allocateMuxer).
+            clearsUHDPaddingCrop: MP4SegmentMuxer.VideoConfig.clearsUHDPaddingCropByDefault,
+            declaredPictureArea: config.declaredPictureArea)
+        let width = Int(config.codecpar.pointee.width), height = Int(config.codecpar.pointee.height)
+        guard let crop = MP4SegmentMuxer.declaredApertureCrop(for: muxerConfig) else {
+            EngineLog.emit("[HLSVideoEngine] AE#1260 picture area not declared: HDR, Dolby Vision, a source "
+                           + "crop, the padding route or bars under 1% (\(width)x\(height))", category: .session)
+            return nil
+        }
+        EngineLog.emit("[HLSVideoEngine] AE#1260 clap declares \(width - crop.left - crop.right)x"
+                       + "\(height - crop.top - crop.bottom) of \(width)x\(height) "
+                       + "(bars \(crop.top)+\(crop.bottom) lines, \(crop.left)+\(crop.right) columns)",
+                       category: .session)
+        return crop.normalizedRect(width: width, height: height)
     }
 
     /// Sodalite#268: the HEVC grades whose record reaches the sample entry and whose RPU AVFoundation
@@ -2086,6 +2126,12 @@ public final class HLSVideoEngine: @unchecked Sendable {
             // offset zero re-fetches the bytes the open (or the warm) already paid for.
             dem.beginIndexPass()
 
+            // AE#1236: a Matroska file that keeps a longer source's timestamps can declare its end
+            // timestamp as its Duration. The last cluster settles which, before the parked-plan check and
+            // the index verdict below compare against the duration. The cursor is reset in step 6 anyway.
+            dem.settleAmbiguousDurationFromTail()
+            durationSeconds = dem.duration
+
             // 2. Prewarm Matroska Cues (or the ASF index) so libavformat's keyframe index is populated.
             //    Bounded: an out-of-bounds Cues index can still degrade into a long scan; abort past the
             //    deadline and fall back to the uniform-stride plan.
@@ -2158,8 +2204,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 }
             }
 
-            // AE#1236: the prewarm loaded the Cues, which is what tells an ffmpeg-written Matroska
-            // Duration (the end timestamp) from a span. Read it again before the plan uses it.
+            // AE#1236: where the tail left it open, the loaded Cues can still tell an ffmpeg-written
+            // Matroska Duration (the end timestamp) from a span. Read it again before the plan uses it.
             let indexedDuration = dem.duration
             if indexedDuration != durationSeconds {
                 EngineLog.emit("[HLSVideoEngine] duration after the index load: "
@@ -2637,12 +2683,17 @@ public final class HLSVideoEngine: @unchecked Sendable {
             convertsAnnexBSamples: framingNormalization.convertsAnnexBSamples,
             nalFramingLatch: NALFramingLatch(confirmed: framingMeasuredLengthPrefixed),
             stereo: stereo.signal,
+            // VOD only: a live init can be rebuilt mid-session from bare parameter sets (#133, a
+            // same-PID SPS change) that carry no colour or crop, so the HDR gate could not hold there.
+            declaredPictureArea: isLiveSession ? nil : declaredPictureArea,
             frameGrid: frameGrid,
             pulldownLatch: transcoder != nil ? nil : pulldownLatch,
             transcoder: transcoder
         )
         self.videoStreamIndex = videoIndex
         self.savedVideoConfig = videoConfig
+        let aperture = Self.declaredCleanAperture(for: videoConfig)
+        declaredCleanApertureBox.withLock { $0 = aperture }
         // Fold degenerate sub-frame segments (keyframe clusters make buildKeyframeSegmentPlan emit
         // ~40 ms segments the producer cannot cut, wedging the near-EOF resume; the plan and producer
         // share these boundaries, so the merge fixes both at once).
@@ -4399,7 +4450,9 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 codecTagOverride: cfg.codecTagOverride, doviConfig: cfg.doviConfig,
                 colorOverride: cfg.colorOverride, extradataOverride: cfg.extradataOverride,
                 convertsAnnexBSamples: cfg.convertsAnnexBSamples,
-                nalFramingLatch: cfg.nalFramingLatch, stereo: cfg.stereo),
+                nalFramingLatch: cfg.nalFramingLatch, stereo: cfg.stereo,
+                // The I-frame rendition presents at the main rendition's size, or trick play jumps.
+                declaredPictureArea: cfg.declaredPictureArea),
             stagingDir: staging)
         let format: IFrameRenditionFormat
         let buildFragment: (Data, Int, IFrameRendition.Entry) -> IFrameFragmentBuilder.Output?
@@ -4632,6 +4685,12 @@ public final class HLSVideoEngine: @unchecked Sendable {
         // below. The side readers read one gate for the whole session, so a restart must not leave
         // a gap where nobody claims the link.
         prod.sideReaderLinkGate = sideReaderLinkGate
+        // AE#1257: a restarted or reopened producer starts an empty ring; the source may resume
+        // elsewhere, and a carried ring would put a hole into a recording from the past.
+        if isLiveSession, recordingLookbackSeconds > 0 {
+            prod.recordingTap.enableLookback(seconds: recordingLookbackSeconds,
+                                             descriptors: prod.makeRecordingDescriptors())
+        }
         prod.playedMediaLedger = playedMediaLedger
         prod.jocObjectsProbe = jocObjectsProbe
         prod.sourceAnnouncesDiscontinuities = liveSourceAnnouncesDiscontinuities

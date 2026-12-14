@@ -691,15 +691,37 @@ final class SoftwarePlaybackHost {
 
     var liveDVRWindowSeconds: Double? { dvrRingHoldsCushionOnly ? nil : dvrRing?.retainedWindowSeconds }
     var liveDVRResidentFloor: Double? {
-        guard !dvrRingHoldsCushionOnly, let pts = dvrRing?.oldestKeyframePts else { return nil }
+        dvrRingHoldsCushionOnly ? nil : ringResidentFloor
+    }
+
+    /// Where an evicted feed cursor lands, on the session axis. A DVR ring keeps the viewer's rewind
+    /// and lands on its oldest keyframe. A cushion ring is always full, so its oldest keyframe is the next
+    /// one evicted: it lands the join lead behind the newest media instead (AE#1267).
+    private func evictionRecoveryTarget(ring: PacketRingBuffer) -> Double? {
+        guard let floor = ringResidentFloor else { return nil }
+        guard dvrRingHoldsCushionOnly, let depth = ring.retainedWindowSeconds else { return floor }
+        liveEdgeLock.lock()
+        let newest = newestSourcePts, start = sessionStartPts
+        liveEdgeLock.unlock()
+        guard newest.isFinite, start.isFinite else { return floor }
+        let lead = liveHoldback.evictionRecoveryLeadSeconds(retainingSeconds: depth)
+        return max(floor, newest - lead - start)
+    }
+
+    /// The oldest retained keyframe on the session axis, for any ring. A cushion-only ring advertises
+    /// no rewind window, but a cursor it evicted still has to land on it (AE#1267).
+    private var ringResidentFloor: Double? {
+        guard let pts = dvrRing?.oldestKeyframePts else { return nil }
         liveEdgeLock.lock(); defer { liveEdgeLock.unlock() }
         guard sessionStartPts.isFinite else { return nil }
         return max(0, pts - sessionStartPts)
     }
 
     /// AE#560: the live recording sink, read on the demux thread for every source packet.
-    nonisolated(unsafe) fileprivate var recordingSink: LiveRecordingSink?
-    fileprivate let recordingSinkLock = NSLock()
+    /// AE#560 / AE#1257: the running recording and the lookback ring.
+    nonisolated let recordingTap = LiveRecordingTap()
+    /// `LoadOptions.recordingLookbackSeconds`. Set by the engine before `load()`.
+    nonisolated(unsafe) var recordingLookbackSeconds: Double = 0
 
     /// True for a live session. Gates ring fill, edge publishing, and the
     /// live-DVR seek branch so the non-live SW path is untouched.
@@ -863,7 +885,7 @@ final class SoftwarePlaybackHost {
                   old < ring.seqBounds.first,
                   PausedFirstFrame.loopsMayRun(isPlaying: self.isPlaying,
                       pausedBeforeFirstFrame: self.pausedBeforeFirstFrame),
-                  let target = self.liveDVRResidentFloor else { return }
+                  let target = self.evictionRecoveryTarget(ring: ring) else { return }
             EngineLog.emit("[SWHost] DVR eviction recovery: cursor=\(old) targetSession=\(target)",
                            category: .swPlayback)
             // Reuse the live seek's decoder/renderer/audio flush, look-ahead reset and
@@ -1215,11 +1237,7 @@ final class SoftwarePlaybackHost {
                                           route: SoftwareAtmosRoute = .pcm) -> AudioDelivery {
         guard resolvedAudioIndex >= 0 else { return sourceCarriesAudio ? .droppedNoPipeline : .noAudioInSource }
         guard decoderOpened else { return .droppedNoPipeline }
-        switch route {
-        case .pcm: return .decoded
-        case .compressedEAC3JOC: return .streamCopy
-        case .apac, .pcmBed, .binauralBed, .decodedEAC3JOC: return .bridged
-        }
+        return route.audioDelivery
     }
 
     /// Whether this session plays audio at all, on whichever route.
@@ -1472,6 +1490,7 @@ final class SoftwarePlaybackHost {
     ) -> DecodedFrameHandler {
         frameUpscaler = nil
         frameToneMapper = nil
+        (decoder as? SoftwareVideoDecoder)?.handsPoolFramesToStage = false
         framePipeline?.settle()
         framePipeline = nil
         if let plan = videoProcessingPlan, upscalePlan == nil, !Self.isDualLayer(decoder) {
@@ -1502,7 +1521,13 @@ final class SoftwarePlaybackHost {
                                             sizePolicy: upscaleSizePolicy)
             else { return handler }
             frameUpscaler = stage
-            let pipeline = makeFramePipeline(handler) { buffer, pts, _ in stage.begin(buffer, pts: pts) }
+            // The upscaler reads each frame and writes its own pool, so the decoder skips its pool copy;
+            // only the frames the stage passes through are copied, on their way to the renderer.
+            let copier = PoolFrameCopier()
+            (decoder as? SoftwareVideoDecoder)?.handsPoolFramesToStage = true
+            let pipeline = makeFramePipeline(handler, passThroughCopy: { copier.copyIfMarked($0) }) { buffer, pts, _ in
+                stage.begin(buffer, pts: pts)
+            }
             framePipeline = pipeline
             return pipeline.frameHandler
         }
@@ -1515,11 +1540,12 @@ final class SoftwarePlaybackHost {
     /// because at delivery the demux loop may already read packets of the next position.
     private func makeFramePipeline(
         _ handler: @escaping DecodedFrameHandler,
+        passThroughCopy: @escaping (CVPixelBuffer) -> CVPixelBuffer? = { $0 },
         begin: @escaping (CVPixelBuffer, CMTime, Data?) -> PipelinedFrameStage.Begun
     ) -> PipelinedFrameStage {
         PipelinedFrameStage(stamp: { [weak self] in self?.decodeGeneration ?? 0 },
                             isCurrent: { [weak self] generation in self?.seekGeneration == generation },
-                            deliver: handler, begin: begin)
+                            deliver: handler, passThroughCopy: passThroughCopy, begin: begin)
     }
 
     // MARK: - Load
@@ -2267,6 +2293,52 @@ final class SoftwarePlaybackHost {
         if startsLoops, !stopRequested { startLoopsIfNeeded() }
     }
 
+    /// AE#800: whether a play gate hold runs, from `decodeAheadOfPlayGate()` to `releasePlayGateHold()`.
+    private(set) var playGateHoldActive = false
+
+    /// AE#800: starts the loops while the engine still waits for the panel's mode switch, so the decode
+    /// from the keyframe up to the start position overlaps the switch instead of following it. Measured
+    /// by a reporter on an Apple TV 4K with 4K AV1: the gate held 2.4 to 2.9 s and the decode then took
+    /// 2.6 to 2.8 s, so the first picture came about 2 s later than before the gate existed.
+    ///
+    /// The reasons for the gate still hold, because nothing leaves the host before the release: frames
+    /// wait in the renderer instead of the layer, audio waits in the output instead of the renderer,
+    /// and the audio session is activated in between (AE#1099). The loops run as under a pause before
+    /// the first frame (Sodalite#104), so the clock stands at rate 0. VOD with a picture only: a live
+    /// join keeps starting at the edge after the gate. Returns false when it did not start.
+    @discardableResult
+    func decodeAheadOfPlayGate() -> Bool {
+        guard isReady, failure == nil, !stopRequested, !demuxLoopStarted, !isLive,
+              videoStreamIndex >= 0 else { return false }
+        let frameRate = demuxer?.stream(at: videoStreamIndex).flatMap { AetherEngine.detectFrameRate(stream: $0) }
+        renderer.holdHandover(frameRate: frameRate)
+        audioOutput?.holdEnqueue()
+        audioOutput?.setPlaybackEnabled(false)
+        pausedByHost = true
+        pausedBeforeFirstFrame = true
+        playGateHoldActive = true
+        EngineLog.emit("[SWHost] AE#800: decoding during the play gate; frames and audio are held until it opens",
+                       category: .swPlayback)
+        startLoopsIfNeeded()
+        return true
+    }
+
+    /// AE#800: hands what the loops decoded during the gate to the layer and the audio renderer. The
+    /// engine calls it after the audio session is active and before `play()` or `pause()`. Off the main
+    /// actor, because handing a frame over runs the frame-time observer and the handover hook, which
+    /// hosts expect off it as on the decode thread.
+    func releasePlayGateHold() async {
+        guard playGateHoldActive else { return }
+        playGateHoldActive = false
+        let renderer = self.renderer
+        let output = audioOutput
+        let (frames, buffers) = await BlockingWork.detached(priority: .userInitiated) {
+            (renderer.releaseHandover(), output?.releaseHeldEnqueue() ?? 0)
+        }.value
+        EngineLog.emit("[SWHost] AE#800: play gate open; released \(frames) held frame(s) and "
+                       + "\(buffers) audio buffer(s)", category: .swPlayback)
+    }
+
     private func startLoopsIfNeeded() {
         guard !demuxLoopStarted else { return }
         audioOutput?.attachVideoLayer(renderer.displayLayer)
@@ -2601,6 +2673,8 @@ final class SoftwarePlaybackHost {
     var videoRendererForTesting: SampleBufferRenderer { renderer }
     /// Exposes source ownership for bounded-buffer and DVR-routing regressions.
     var directLiveReadAheadForTesting: DirectLiveAudioReadAhead? { directLiveReadAhead }
+    var feedCursorForTesting: Int { readFeedCursor() }
+    var dvrRingFirstSeqForTesting: Int? { dvrRing?.seqBounds.first }
     /// Observes successful renderer delivery; install before playback and never reenter the output.
     func observeDeliveredAudioForTesting(_ observer: @escaping @Sendable () -> Void) {
         audioOutput?.afterRendererEnqueueForTesting = observer
@@ -2626,6 +2700,13 @@ final class SoftwarePlaybackHost {
     var audioAutomaticFlushCountForTesting: Int? { audioOutput?.automaticFlushCount }
     /// AE#1099: whether the loops that feed the renderers have started; nothing is enqueued before.
     var loopsStartedForTesting: Bool { demuxLoopStarted }
+    /// AE#800: what waits for the play gate to open, and what the layer has taken.
+    var heldFramesForTesting: Int { renderer.heldHandoverCount }
+    var heldFrameCapacityForTesting: Int { renderer.heldHandoverCapacity }
+    var heldAudioBuffersForTesting: Int { audioOutput?.heldBufferCount ?? 0 }
+    var layerFramesForTesting: Int { renderer.acceptedFrameCount }
+    var framesDecodedForTesting: Int { framesEnqueued }
+    var audioOutputForTesting: AudioOutput? { audioOutput }
     /// A session the system has invalidated and whose rebuild is owed, as `handleVideoSessionLost()` leaves it.
     func setVideoSessionRecoveryOwedForTesting() { videoSessionRecoveryOwed = true }
     func keyframeWhileSessionLostForTesting() { handleKeyframeWhileSessionLost() }
@@ -3396,6 +3477,12 @@ final class SoftwarePlaybackHost {
             self?.subtitleTapSink
         }
         let playedMediaLedger = playedMediaLedger
+        // AE#1257: the lookback starts with the read loops, once the demuxer knows its streams. A
+        // new loop (a reopen) starts a new ring; the old one would hold another source's axis.
+        if isLive, recordingLookbackSeconds > 0 {
+            self.recordingTap.enableLookback(seconds: recordingLookbackSeconds,
+                                             descriptors: recordingStreamDescriptors())
+        }
         // AE#560: both read loops hand every source packet to this before any branching.
         let recordingTap: @Sendable (UnsafeMutablePointer<AVPacket>) -> Void = { [weak self] pkt in
             self?.tapForRecording(pkt)
@@ -3994,7 +4081,7 @@ final class SoftwarePlaybackHost {
                 let lead = lastPTS.isFinite ? lastPTS - clock : 0
                 let newest = newestSourcePts()
                 let ahead = newest.isFinite ? newest - clock : 0
-                let cushion = liveHoldback().resumeCushionSeconds
+                let cushion = liveHoldback().resumeCushionSeconds(retainingSeconds: ring.retainedWindowSeconds)
                 switch AudioLookaheadPolicy.clockAction(
                     rebuffering: rebuffering,
                     lastFedAudioPTS: lastPTS,
@@ -4197,13 +4284,18 @@ final class SoftwarePlaybackHost {
             if cursor < bounds.first {
                 // Recover BEFORE audio look-ahead can enqueue retained packets on the old clock.
                 // Empty/oversized GOPs wait for a retained keyframe instead of inventing a target.
-                if ring.oldestKeyframePts != nil {
-                    recoverCursor(cursor)
-                } else {
-                    condition.lock()
-                    _ = condition.wait(until: Date(timeIntervalSinceNow: 0.25))
-                    condition.unlock()
+                // The recovery runs on the main actor and broadcasts when it is done, so this waits for it
+                // instead of asking again at once: a recovery that cannot land spun this thread and queued
+                // one main-actor task per pass (AE#1267, 110 % CPU for 15 minutes).
+                // Every append broadcasts too, so the wait runs on the cursor, not on the first wakeup.
+                if ring.oldestKeyframePts != nil { recoverCursor(cursor) }
+                let deadline = Date(timeIntervalSinceNow: 0.25)
+                condition.lock()
+                while readCursor() == cursor, seekGeneration() == generation, !stopRequested(),
+                      Date() < deadline {
+                    _ = condition.wait(until: deadline)
                 }
+                condition.unlock()
                 return true
             }
             // Audio is pumped only after an evicted cursor has been recovered onto the new clock.
@@ -5764,25 +5856,12 @@ extension SoftwarePlaybackHost: LiveRecordingHost {
     }
 
     func setRecordingSink(_ sink: LiveRecordingSink?) {
-        recordingSinkLock.lock()
-        recordingSink = sink
-        recordingSinkLock.unlock()
+        recordingTap.setSink(sink)
     }
 
     /// Demux thread. Non-blocking by the sink's contract.
     nonisolated func tapForRecording(_ packet: UnsafeMutablePointer<AVPacket>) {
-        recordingSinkLock.lock()
-        let sink = recordingSink
-        recordingSinkLock.unlock()
-        guard let sink, let data = packet.pointee.data, packet.pointee.size > 0 else { return }
-        sink.accept(
-            packetBytes: UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)),
-            sourceStreamIndex: packet.pointee.stream_index,
-            pts: packet.pointee.pts,
-            dts: packet.pointee.dts,
-            duration: packet.pointee.duration,
-            isKeyframe: (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
-        )
+        recordingTap.tap(packet)
     }
 }
 

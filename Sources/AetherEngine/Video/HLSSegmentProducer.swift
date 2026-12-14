@@ -38,6 +38,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
         let nalFramingLatch: NALFramingLatch?
         /// Forwarded to `MP4SegmentMuxer.VideoConfig.stereo`.
         let stereo: StereoVideoSignal?
+        /// Forwarded to `MP4SegmentMuxer.VideoConfig.declaredPictureArea` (AE#1260).
+        let declaredPictureArea: CGRect?
         /// AE#886: the exact frame grid of a constant-rate track on a coarse time base. Non-nil gives
         /// the muxer the grid's time base and puts every on-grid frame onto its slot.
         let frameGrid: CFRFrameGrid?
@@ -61,12 +63,14 @@ final class HLSSegmentProducer: @unchecked Sendable {
             convertsAnnexBSamples: Bool = false,
             nalFramingLatch: NALFramingLatch? = nil,
             stereo: StereoVideoSignal? = nil,
+            declaredPictureArea: CGRect? = nil,
             frameGrid: CFRFrameGrid? = nil,
             pulldownLatch: PulldownCadenceLatch? = nil,
             transcoder: VideoTranscoder? = nil
         ) {
             self.transcoder = transcoder
             self.stereo = stereo
+            self.declaredPictureArea = declaredPictureArea
             self.frameGrid = frameGrid
             self.pulldownLatch = pulldownLatch
             self.codecpar = codecpar
@@ -137,8 +141,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// AE#560: the live recording sink, read on the pump thread for every source packet. It gets
     /// its own lock rather than sharing `restartLock`: the tap is on the hot path and must never
     /// contend with a restart.
-    fileprivate let recordingSinkLock = NSLock()
-    fileprivate var recordingSink: LiveRecordingSink?
+    /// AE#560 / AE#1257: the running recording and the lookback ring.
+    let recordingTap = LiveRecordingTap()
 
     /// One-packet lookahead per source for the dual-demuxer pull-merge (yields lower-DTS first).
     private var mergeMainLookahead: UnsafeMutablePointer<AVPacket>?
@@ -1366,6 +1370,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// seek as a timeline discontinuity.
     private func discardPregateScanState() {
         freeUnreplayedPregateAudio()
+        audioCadence = nil
+        audioCadenceChecked = false
         pregateAudioReplaySorted = false
         pregateAudioOverflowLogged = false
         pregateVideoDropCount = 0
@@ -2575,7 +2581,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
             extradataOverride: isAdCreative ? nil : videoConfig.extradataOverride,
             convertsAnnexBSamples: isAdCreative ? false : videoConfig.convertsAnnexBSamples,
             nalFramingLatch: isAdCreative ? nil : videoConfig.nalFramingLatch,
-            stereo: isAdCreative ? nil : videoConfig.stereo
+            stereo: isAdCreative ? nil : videoConfig.stereo,
+            // A reconstructed init (live only: SSAI, a #133 join, a same-PID SPS change) has no colour or
+            // crop to gate on, so it never declares one; the engine passes no area to a live session anyway.
+            declaredPictureArea: reconstructedVideoConfig != nil ? nil : videoConfig.declaredPictureArea
         )
         let muxerAudio: MP4SegmentMuxer.AudioConfig? = audioConfig.map { a in
             MP4SegmentMuxer.AudioConfig(codecpar: a.codecpar, timeBase: a.inputTimeBase,
@@ -5364,12 +5373,13 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// subtitles for the rest of the session (heard on an Apple TV 4K, 2nd generation, at every damaged
     /// stretch of a Matroska file). Silence that decodes to exactly the span it covers keeps the track
     /// on its timestamps: a brief cut in the sound, then the picture, sound and subtitles together.
+    @discardableResult
     private func fillAudioHole(before packet: UnsafeMutablePointer<AVPacket>, audio: AudioConfig,
-                               muxer: MP4SegmentMuxer) {
+                               muxer: MP4SegmentMuxer) -> Int {
         let audioTb = muxer.muxerAudioTimeBase
         guard audioTb.den > 0, muxer.writtenAudioEndPts != Int64.min, packet.pointee.dts != Int64.min,
               let span = Self.audioHoleSpan(writtenEnd: muxer.writtenAudioEndPts, nextDts: packet.pointee.dts,
-                                            timeBase: audioTb) else { return }
+                                            timeBase: audioTb) else { return 0 }
         let from = Double(span.start) * av_q2d(audioTb)
         let to = Double(span.end) * av_q2d(audioTb)
         // Filled whether or not the video lost the stretch too: a gap in the audio alone (Opus DTX,
@@ -5395,7 +5405,95 @@ final class HLSSegmentProducer: @unchecked Sendable {
             EngineLog.emit("[HLSSegmentProducer] audio hole \(String(format: "%.3f", from))-\(String(format: "%.3f", to))s "
                            + "filled with \(written) silent \(encoder) frame(s)", category: .session)
         }
+        return written
     }
+
+    /// AE#1262: silence for timestamps that ran a frame or more ahead of the decoded sound, in steps
+    /// too small for `fillAudioHole` (or hidden from it, since an MP4 frame's duration already spans
+    /// the step). See `AudioCadenceLedger`.
+    private func fillAudioCadence(before packet: UnsafeMutablePointer<AVPacket>, audio: AudioConfig,
+                                  muxer: MP4SegmentMuxer) {
+        if !audioCadenceChecked {
+            audioCadenceChecked = true
+            audioCadence = Self.makeAudioCadenceLedger(audio, timeBase: muxer.muxerAudioTimeBase)
+        }
+        guard packet.pointee.dts != Int64.min, audioCadence != nil else { return }
+        guard let fill = audioCadence?.fill(before: packet.pointee.dts) else {
+            if audioCadence?.gaveUp == true {
+                audioCadence = nil
+                EngineLog.emit("[HLSSegmentProducer] AE#1262 audio timestamps run ahead of the sound faster than "
+                               + "\(String(format: "%.1f", AudioCadenceLedger.maxSmallStepShare * 100)) % at "
+                               + "\(String(format: "%.3f", Double(packet.pointee.dts) * av_q2d(muxer.muxerAudioTimeBase)))s; "
+                               + "no more silence goes in (\(audioCadenceFrames) frame(s) so far)", category: .session)
+            }
+            return
+        }
+        let stamps = fill.timestamps
+        var written = 0
+        let outcome = AudioTailPadding.streamSilence(
+            codecpar: audio.codecpar, startTicks: stamps[0], endTicks: packet.pointee.dts,
+            timeBase: muxer.muxerAudioTimeBase, frames: stamps.count, write: { silent in
+                if written < stamps.count {
+                    let next = written + 1 < stamps.count ? stamps[written + 1] : packet.pointee.dts
+                    silent.pointee.pts = stamps[written]
+                    silent.pointee.dts = stamps[written]
+                    silent.pointee.duration = next - stamps[written]
+                    silent.pointee.stream_index = muxer.audioOutputStreamIndex
+                    if muxer.writePacket(silent).rc >= 0 { written += 1 }
+                }
+                var pkt: UnsafeMutablePointer<AVPacket>? = silent
+                trackedPacketFree(&pkt)
+            })
+        audioCadence?.noteSilence(frames: written)
+        let tb = av_q2d(muxer.muxerAudioTimeBase)
+        let at = Double(packet.pointee.dts) * tb
+        switch outcome {
+        case .unavailable(let reason):
+            audioCadence = nil
+            if fill.isHole { unconfirmedAudioHoles.append((Double(stamps[0]) * tb, at)) }
+            EngineLog.emit("[HLSSegmentProducer] AE#1262 audio drift at \(String(format: "%.3f", at))s not filled: "
+                           + "\(reason); the sound runs ahead of its timestamps from here", category: .session)
+        case .streamed(let encoder, _):
+            audioCadenceFrames += written
+            if fill.isHole {
+                unconfirmedAudioHoles.append((Double(stamps[0]) * tb, at))
+            }
+            if fill.isHole || audioCadenceFills < 3 || audioCadenceFills % 100 == 0 {
+                EngineLog.emit("[HLSSegmentProducer] AE#1262 \(written) silent \(encoder) frame(s) before "
+                               + "\(String(format: "%.3f", at))s keep the sound on its timestamps"
+                               + (fill.isHole ? " (hole)" : "")
+                               + " (fill \(audioCadenceFills + 1), \(audioCadenceFrames) frame(s) so far)",
+                               category: .session)
+            }
+            audioCadenceFills += 1
+        }
+    }
+
+    /// A ledger for codecs whose every frame decodes to the same number of samples and whose silence
+    /// the hole fill can encode: AAC-LC and AC-3. Others play as before.
+    static func makeAudioCadenceLedger(_ audio: AudioConfig, timeBase: AVRational) -> AudioCadenceLedger? {
+        guard audio.bridge == nil else { return nil }
+        let par = audio.codecpar.pointee
+        let samples: Int64
+        switch par.codec_id {
+        case AV_CODEC_ID_AAC:
+            let extradata = par.extradata.map { Array(UnsafeBufferPointer(start: $0, count: Int(par.extradata_size))) } ?? []
+            guard AudioTailPadding.aacIsLowComplexity(profile: par.profile, extradata: extradata) else { return nil }
+            samples = par.frame_size > 0 ? Int64(par.frame_size) : 1024
+        case AV_CODEC_ID_AC3:
+            samples = par.frame_size > 0 ? Int64(par.frame_size) : 1536
+        default:
+            return nil
+        }
+        return AudioCadenceLedger(frameSamples: samples, sampleRate: par.sample_rate, timeBase: timeBase)
+    }
+
+    /// Pump thread. Built on the first stream-copy audio packet; dropped with the rest of the scan
+    /// state when the gate re-aims, and with the producer on a restart.
+    private var audioCadence: AudioCadenceLedger?
+    private var audioCadenceChecked = false
+    private var audioCadenceFills = 0
+    private var audioCadenceFrames = 0
 
     /// AE#1208: the bridged counterpart of `fillAudioHole`. The bridge already filled each gap in its
     /// own codec; here each gap waits, like a stream-copy hole, for the video to say whether it lost
@@ -5774,13 +5872,19 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
         packet.pointee.stream_index = muxer.audioOutputStreamIndex
         av_packet_rescale_ts(packet, audio.inputTimeBase, muxer.muxerAudioTimeBase)
+        let dts = packet.pointee.dts
         if !isLive {
-            fillAudioHole(before: packet, audio: audio, muxer: muxer)
+            let holeFrames = fillAudioHole(before: packet, audio: audio, muxer: muxer)
+            audioCadence?.noteSilence(frames: holeFrames)
+            // The hole fill already wrote silence up to this packet; a remainder waits for the next one.
+            if holeFrames == 0 { fillAudioCadence(before: packet, audio: audio, muxer: muxer) }
             settleAudioHoles(muxer: muxer)
         }
         let prime = copyAudioPrimeCandidate(packet)
         let corrupt = (packet.pointee.flags & AV_PKT_FLAG_CORRUPT) != 0
-        if muxer.writePacket(packet).rc >= 0, let prime {
+        let wroteAudio = muxer.writePacket(packet).rc >= 0
+        if wroteAudio, dts != Int64.min { audioCadence?.noteWritten(dts: dts) }
+        if wroteAudio, let prime {
             audioMoovPrimeFrame = prime
             noteMuxedAudioLayout(prime, corrupt: corrupt)
             if !corrupt { jocObjectsProbe?.feed(prime) }
@@ -5896,6 +6000,12 @@ enum DualSourceMergeOrder {
 extension HLSSegmentProducer: LiveRecordingHost {
 
     func recordingStreamDescriptors() -> [RecordingStreamDescriptor] {
+        makeRecordingDescriptors()
+    }
+
+    /// The body of `recordingStreamDescriptors`, callable off the main actor. The demuxers are
+    /// `let`s, so the lookback can be set up wherever the producer is built.
+    nonisolated func makeRecordingDescriptors() -> [RecordingStreamDescriptor] {
         var out: [RecordingStreamDescriptor] = []
 
         let videoIndex = demuxer.videoStreamIndex
@@ -5935,24 +6045,11 @@ extension HLSSegmentProducer: LiveRecordingHost {
     }
 
     func setRecordingSink(_ sink: LiveRecordingSink?) {
-        recordingSinkLock.lock()
-        recordingSink = sink
-        recordingSinkLock.unlock()
+        recordingTap.setSink(sink)
     }
 
     /// Pump thread. Non-blocking by the sink's contract.
-    func tapForRecording(_ packet: UnsafeMutablePointer<AVPacket>) {
-        recordingSinkLock.lock()
-        let sink = recordingSink
-        recordingSinkLock.unlock()
-        guard let sink, let data = packet.pointee.data, packet.pointee.size > 0 else { return }
-        sink.accept(
-            packetBytes: UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)),
-            sourceStreamIndex: packet.pointee.stream_index,
-            pts: packet.pointee.pts,
-            dts: packet.pointee.dts,
-            duration: packet.pointee.duration,
-            isKeyframe: (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
-        )
+    nonisolated func tapForRecording(_ packet: UnsafeMutablePointer<AVPacket>) {
+        recordingTap.tap(packet)
     }
 }
