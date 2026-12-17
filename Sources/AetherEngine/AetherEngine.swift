@@ -6049,7 +6049,7 @@ public final class AetherEngine: ObservableObject {
         // AetherEngine#10: a @MainActor async body without a suspension point blocks the main thread
         // despite the async signature; a detached task's value introduces a real background hop,
         // and BlockingWork keeps that hop off the cooperative pool while the open blocks.
-        let probeProfile = playbackOpenProfile(options: options)
+        let probeProfile = playbackOpenProfile(options: options, resumingAt: startPosition)
         let onProbeTaskCompleted = probeTaskCompletedForTesting
         let probeTask = BlockingWork.detached(priority: .userInitiated) { [probe, source, options, probeProfile, onProbeTaskCompleted] in
             defer { onProbeTaskCompleted?() }
@@ -9251,10 +9251,6 @@ public final class AetherEngine: ObservableObject {
     /// host load that supersedes it: both enter while the flag is still up.
     private var rebuildEnteringLoad = false
 
-    /// Master attempts on a wireless AirPlay hop before the media fallback (#227). Two, matching the #35
-    /// gate: the first attempt is what makes a Match-Dynamic-Range receiver switch its output to HDR, and
-    /// the second is the one that can be accepted once it has.
-    static let airPlayMasterAttempts = 2
     private var airPlayProgressWatchdog: Task<Void, Never>?
 
     private var displayModeDiagnostic: Task<Void, Never>?

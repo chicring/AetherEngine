@@ -10,7 +10,48 @@ the public-API contract.
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [7.83.1] - 2026-12-15
+
 ### Added
+
+- **A subtitle track that gets no decoder now says why (AE#1281).** The drain line only read `outcome=noDecoder`, and
+  none of the steps that can refuse a decoder wrote anything, so a DVB teletext track that never showed a cue could
+  not be told apart from a missing codec. A `#1281 subtitle decoder refused` line now names the step and, for an open
+  that failed, FFmpeg's error text. At most one line per stream and reason every 30 s.
+
+### Fixed
+
+- **Play/Pause on the Siri Remote resumes again in the first minute of a pause on an Atmos session (AE#1284).** On a
+  tvOS session that keeps the receiver in Dolby Atmos with a silent stream, that stream plays on for 60 s after a pause
+  (#848), and tvOS then sends the button as a pause command. The paused session ignored it, so only Select resumed.
+  The engine now treats a pause that arrives while it is paused and the stream still plays as play.
+
+- **A seek into cached video no longer stalls or refetches when the cached part runs out.** After a seek onto a band
+  an earlier producer had left on disk, the active producer stayed where the viewer had been. Forward, it went on
+  fetching the region the viewer left, and the gap after the band was asked for only a few seconds before the
+  buffer ran dry: on a 15 Mbps file with 10 s GOPs over a 22 Mbps link, playback froze 30 s at the band's end 50 s
+  after a seek that landed in 0.2 s. Backward, it restarted at the target and fetched the band again (126 MB on
+  the same file, the lead falling from 70 s to 11 s), or for a band of 8 segments or more stayed where it was. The
+  producer now restarts at the band's gap when the seek lands, in both directions, without fetching the band
+  again and without publishing a seek. See
+  [Architecture › Native](docs/architecture-native.md#seeks-and-the-segment-cache).
+
+## [7.83.0] - 2026-12-14
+
+### Added
+
+- **Four per-load options for faster VOD starts and seeks, all off by default.** On a high-bitrate file over a link
+  that is not much faster, a start or a seek outside the buffer waited for whole 4 s segments and then for AVPlayer's
+  own estimate of the link, and a host could change neither. `LoadOptions.vodSegmentDuration` cuts a keyframe-indexed
+  VOD source between 1 and 4 s, and the default cache window keeps covering the same seconds.
+  `LoadOptions.vodStartsPromptly` ends AVPlayer's wait once 1.5 s is buffered and has filled at 1.5 times the playing
+  rate. `LoadOptions.sourceTailPrefetchBytes` fetches more of the tail beside the head, for Matroska files whose index
+  is larger than 64 KB. `LoadOptions.boundsResumedHeadFetch` asks a resumed load's source for 4 MB of head instead of
+  32. Live, the software path and a load that sets none of them are unchanged. `aetherctl play` has a flag for each.
+  See [API › Buffering and caching](docs/api.md#buffering-and-caching) and the numbers in
+  [Measurements](docs/measurements.md#play-vod-start-and-seek-levers).
 
 - **A host can declare the picture area, so AVKit's own zoom works on letterboxed remuxes (AE#1260, asked for by @hp561).**
   A Blu-ray remux often stores a 2.39:1 film in 1920x1080 with the bars encoded into the image. AVPlayer saw a 16:9
@@ -50,6 +91,20 @@ the public-API contract.
 
 ### Changed
 
+- **Remote movies start and resume sooner on slow connections.** Opening a Matroska file could reconnect after
+  missing an index at the end of the file, and a resume went back to byte zero before jumping to the saved
+  position. The player now looks up the Matroska index early, skips that trip back on resume and can use a
+  prewarm download already in progress.
+
+- **Seeking spends less time waiting for the old position.** The player can interrupt a stalled read, use the
+  connection speed to decide when to jump ahead and reuse nearby bytes when you scrub back.
+
+- **Live TV can start before the first segment finishes downloading.** For unencrypted MPEG-TS streams, playback
+  can begin as soon as the player recognizes the stream and its program tables.
+
+- **Playback does less work per frame and segment.** The player reuses audio buffers and groups small writes and
+  notifications as it prepares and sends video to the system player.
+
 - **SD upscaling finishes with Lanczos-3 instead of MetalFX, and runs without MetalFX at all.** The automatic scaler ran
   VideoToolbox super resolution, then MetalFX, and needed MetalFX and tvOS 27.2 for SD. Now the ML pass is followed by
   Lanczos-3, and a device without an ML factor (an A12 Apple TV) gets Lanczos-3 alone. The quality is the same (49.26
@@ -76,6 +131,30 @@ the public-API contract.
 
 ### Fixed
 
+- **A drifting 60 fps track no longer leaves the frame grid while it sits half a frame off (AE#1273, reported with
+  measurements by @Brady3035).** The drift band from PR #1139 only opened when a segment's first frame was within
+  three eighths of a frame of the grid. At 60 fps that is 6.25 ms, so for a quarter of every drift cycle each segment
+  fell back to the one-tick test and every frame went out as 16 and 17 ms steps. A band now carries on from the
+  previous segment up to five eighths of a frame, then moves on one slot once. A producer started inside that
+  stretch opens the band on the later slot. And when the band moves on at a cut, the fragment's first decode time
+  now continues the previous one, because movenc otherwise pulled that frame a slot back onto its neighbour. A
+  150 s window across the move on a 60 fps file drifting 50 ppm went from 4,291 of 9,356 steps off a frame, two of
+  them two frames on one time, to a single two-frame step. A model of his 2 ppm file restarted at 55, 60, 69 and 75
+  minutes snaps from the second frame on (`CFRFrameGridTests`).
+
+- **A file shorter than 64 KB no longer turns off the tail prefetch for its whole server.** The server answers the
+  suffix request with the whole file, and the engine read that as a server that declines suffix ranges, a verdict
+  it keeps for the rest of the process. One short clip played from a server then cost every later open of a film on
+  that server the #281 round trip. The whole file is now taken as the tail.
+
+- **A live channel that switches video codec mid-stream keeps its picture (AE#1269, reported with a repro by @Sharo0s).**
+  Some IPTV feeds change from HEVC to H.264 (or back) on the same PID without closing the connection. The producer
+  kept writing the new slices into the old track, so audio went on and the picture froze on the last frame until the
+  app reloaded. It now spots the other codec's parameter sets on a keyframe and rotates to a versioned init in the
+  new codec, the same seam an SSAI ad takes, and logs `same-PID codec change`. Measured on the reporter's
+  HEVC 1080p50 to H.264 720p25 stream: the largest gap between two shown frames is 60 ms at the switch. See
+  [Formats › Live feeds that change video codec](docs/formats.md#live-feeds-that-change-video-codec).
+
 - **Re-encoded TrueHD no longer drifts ahead of the picture when the decoder skips short stretches (AE#1268, reported
   with a full analysis by @imbenjamin).** On a Blu-ray remux of *Incredibles 2* the TrueHD decoder skipped 16
   stretches of 11 to 103 ms ("Stream parameters not seen") while the packets ran on without a gap. Each was too short
@@ -91,6 +170,12 @@ the public-API contract.
   the join lead behind the newest media (a long pause hit the same dead end), and the feeder waits for that
   recovery instead of asking again in a loop. See
   [API › `liveEdgeCushionSeconds`](docs/api.md#liveedgecushionseconds).
+
+- **Bitmap subtitles cropped tightly to their text are read in full when Vision falls back to its fast reader (PR #1270 by @nulltuple).**
+  Where the accurate model is unavailable (#552), the fast reader lost glyphs at the edge of the picture: a cue
+  cropped to the ink of "He left at 9:30 today" read as "e left at 9:30 toda", and "HELLO 123" as nothing usable.
+  The fast pass now reads a copy with an opaque black border, and the boxes still refer to the cue's own picture. See
+  [Formats › Bitmap cues as text](docs/formats.md#bitmap-cues-as-text-ae1114).
 
 - **An HD SDR stream that tags BT.709 but no transfer no longer plays too bright on the native route (AE#1263, reported by @raleesound).**
   x264 Blu-ray encodes often declare BT.709 primaries and matrix and leave the transfer out. The init segment
@@ -177,6 +262,14 @@ the public-API contract.
   names a script or region the file's tag leaves out now goes into `LANGUAGE` (`zh-Hans`, `zh-Hant`, `zh-yue`,
   `es-419`, `es-ES`, `pt-BR`, `pt-PT`, `fr-CA`), so "Chinese (Simplified)" and "Chinese (Traditional)" no longer
   both read "Chinese". `NativeSubtitleTrack.displayName` matches the menu label now.
+- **10-bit AV1 no longer crashes on the tvOS and iOS Simulator (AE#1280, reported with the cause by @cmcpherson274).**
+  Since 7.51.0 the GPU conversion read a 4K picture where dav1d left it, through a Metal buffer over the
+  decoder's memory. The simulator's Metal driver shares such a buffer through `xpc_shmem_create`, which traps
+  on memory from `malloc`, so a 4K 10-bit AV1 file stopped the app on its first frames. A simulator now copies
+  the picture into the staging buffer first. Devices and the Mac keep reading it in place.
+- **A build with every optional component no longer shows compiler warnings.** Four warnings in the DTS:X
+  decoder, the dual-layer output route and the FEL fold check showed only with the traits on, in an adopter's
+  own build.
 - **The package builds for Mac Catalyst again (AE#1250).** `NormalizationTap` and `BinauralRenderer` use
   `UnsafeMutableAudioBufferListPointer`, which comes from the CoreAudio overlay. iOS and tvOS pull it in through
   AVFoundation and AudioToolbox, Catalyst does not, so both files now import CoreAudio like the other audio files.
@@ -185,11 +278,24 @@ the public-API contract.
 
 - **Lanczos upscaling takes about 28% less GPU time, with the same picture.** Each thread of the fused kernels now computes two neighbouring samples and writes them as one texel, which halves the write instructions and lets two outputs share their source reads. 1920x1080 to 3840x2160 on an M1 Max: 0.24 to 0.17 ms of GPU per frame. Every tile now fits 16 KB of threadgroup memory, so A8 and A10X GPUs run the same kernels as every other GPU instead of a shorter tile. Not yet timed on an Apple TV. See [Measurements › Lanczos for 1080p](docs/measurements.md#lanczos-for-1080p).
 
+- **EWA Lanczos takes less GPU time at 2x and 3x, with the same picture (AE#1272).** The repeating kernel writes the two
+  samples of each 2x repeat row as one texel, runs wider threadgroups at 2x and 3x, and lets the planes and the
+  border run concurrently. On an M1 Max, GPU per frame for `ewa_lanczos`: 1920x1080 to 3840x2160 0.237 to 0.210 ms,
+  1280x720 to 3840x2160 0.216 to 0.193 ms, 1916x1036 to 3840x2076 0.243 to 0.203 ms. Every output byte is unchanged. See
+  [Measurements › EWA Lanczos](docs/measurements.md#ewa-lanczos-ewalanczos).
+
 - **Under the upscaler, VideoToolbox-decoded frames skip the copy into the decoder's own pool (AE#1266).** Every frame
   the software path decoded through VideoToolbox was copied on the GPU before the upscaler read it, which held
   the decoder's thread about 1.1 ms per 720p frame and 1.7 ms per 1080p frame on an M1 Max, about a fifth of
   its time per frame. The upscaler now reads the decoded frame itself. A frame it passes through is still
   copied on its way out, so no buffer from FFmpeg's pool reaches the display layer (#107). See
+  [Architecture › Hardware decode for H.264 and HEVC](docs/architecture-software.md#hardware-decode-for-h264-and-hevc).
+- **Under the upscaler, deinterlaced frames skip the copy too (AE#1266).** The GPU deinterlacer's frames were
+  still copied before the upscaler read them, two copies per input frame, because FFmpeg's pool hands a field's
+  buffer to the next field once the frame is released. On an M1 Max that held the decoder's thread 9.6 ms per
+  1080i input frame; it is now 2.1 ms (6.3 to 0.9 ms at 480i). The decoder now keeps a reference to each frame
+  until the upscaler delivered it, so the pool cannot reuse the buffer, and the copy is gone. Frames the
+  upscaler passes through are still copied on their way out (#107). See
   [Architecture › Hardware decode for H.264 and HEVC](docs/architecture-software.md#hardware-decode-for-h264-and-hevc).
 
 ## [7.82.0] - 2026-12-11

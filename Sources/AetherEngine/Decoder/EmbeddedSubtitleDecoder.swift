@@ -72,11 +72,15 @@ final class EmbeddedSubtitleDecoder {
 
     /// Open the subtitle decoder for `stream`. Returns `nil` if the codec couldn't be opened.
     convenience init?(stream: UnsafeMutablePointer<AVStream>, sourceVideoWidth: Int32, sourceVideoHeight: Int32, sourceIsPQ: Bool = false, preserveASSMarkup: Bool = false, teletextPage: Int? = nil) {
-        guard let codecpar = stream.pointee.codecpar else { return nil }
+        guard let codecpar = stream.pointee.codecpar else {
+            SubtitleDecoderOpenLog.note(stream: stream.pointee.index, codec: nil, reason: "noCodecParameters")
+            return nil
+        }
         self.init(codecpar: codecpar, sourceVideoWidth: sourceVideoWidth,
                   sourceVideoHeight: sourceVideoHeight, sourceIsPQ: sourceIsPQ,
                   preserveASSMarkup: preserveASSMarkup, teletextPage: teletextPage,
-                  textLanguage: SubtitleTextCharset.declaredLanguage(of: stream))
+                  textLanguage: SubtitleTextCharset.declaredLanguage(of: stream),
+                  streamIndex: stream.pointee.index)
         // Some demuxers default to AVDISCARD_DEFAULT and swallow packets; force NONE so everything
         // reaches av_read_frame. A stream the producer left at AVDISCARD_ALL stays off: it was
         // dropped on purpose (e.g. its track ends before the producer's anchor), and re-arming it
@@ -88,10 +92,17 @@ final class EmbeddedSubtitleDecoder {
 
     /// Open the subtitle decoder for a stream's parameters alone. #921: a bitmap sidecar keeps a
     /// copy of its parameters after its container is closed, and builds its drain decoders from it.
-    init?(codecpar: UnsafePointer<AVCodecParameters>, sourceVideoWidth: Int32, sourceVideoHeight: Int32, sourceIsPQ: Bool = false, preserveASSMarkup: Bool = false, teletextPage: Int? = nil, textLanguage: String? = nil) {
-        guard codecpar.pointee.codec_type == AVMEDIA_TYPE_SUBTITLE else { return nil }
+    init?(codecpar: UnsafePointer<AVCodecParameters>, sourceVideoWidth: Int32, sourceVideoHeight: Int32, sourceIsPQ: Bool = false, preserveASSMarkup: Bool = false, teletextPage: Int? = nil, textLanguage: String? = nil, streamIndex: Int32? = nil) {
         let id = codecpar.pointee.codec_id
-        guard let codec = avcodec_find_decoder(id) else { return nil }
+        guard codecpar.pointee.codec_type == AVMEDIA_TYPE_SUBTITLE else {
+            SubtitleDecoderOpenLog.note(stream: streamIndex, codec: id,
+                                        reason: "notSubtitle(type=\(codecpar.pointee.codec_type.rawValue))")
+            return nil
+        }
+        guard let codec = avcodec_find_decoder(id) else {
+            SubtitleDecoderOpenLog.note(stream: streamIndex, codec: id, reason: "noDecoderRegistered")
+            return nil
+        }
         let ctx: UnsafeMutablePointer<AVCodecContext>
         do {
             ctx = try FFmpegDecoderContext.open(
@@ -107,6 +118,14 @@ final class EmbeddedSubtitleDecoder {
                 }
             }
         } catch {
+            let reason: String
+            switch error as? FFmpegDecoderContext.Failure {
+            case .allocation?: reason = "allocation"
+            case .parameters(let code)?: reason = "parameters(\(FFmpegErr.text(for: code)))"
+            case .open(let code)?: reason = "open(\(FFmpegErr.text(for: code)))"
+            case nil: reason = "\(error)"
+            }
+            SubtitleDecoderOpenLog.note(stream: streamIndex, codec: id, reason: reason)
             return nil
         }
 
