@@ -1327,6 +1327,24 @@ extension AetherEngine {
         (observedAtLoad ?? readNow()).assertingDolbyVision(hostAssertsDolbyVision)
     }
 
+    /// AE#535 follow-up (Themby): a background-torn-down URL session rebuilt on foreground return
+    /// runs through `load()`, not `reloadWithAudioOverride()`. Within the ~0.7-2.5 s wake window,
+    /// `AVPlayer.eligibleForHDRPlayback` / `availableHDRModes` can transiently report false even though
+    /// the display did not change. Keeping the prior session's observed table for the same source
+    /// prevents downgrading Dolby Vision / HDR routing to media-direct, clamping `videoFormat` to
+    /// `.sdr`, and discarding the parked segment cache (`ParkingOutputConfiguration`).
+    nonisolated static func backgroundReturnDisplayCapabilities(
+        live: DisplayCapabilities,
+        previousObserved: DisplayCapabilities?,
+        sameSource: Bool,
+        inBackgroundReturnWindow: Bool
+    ) -> DisplayCapabilities {
+        guard sameSource, inBackgroundReturnWindow, let previousObserved else { return live }
+        let hdrRevoked = previousObserved.supportsHDR && !live.supportsHDR
+        let dvRevoked = previousObserved.supportsDolbyVision && !live.supportsDolbyVision
+        return (hdrRevoked || dvRevoked) ? previousObserved : live
+    }
+
     private nonisolated static func streamHasDV(stream: UnsafeMutablePointer<AVStream>) -> Bool {
         let nb = Int(stream.pointee.codecpar.pointee.nb_coded_side_data)
         guard nb > 0, let sideData = stream.pointee.codecpar.pointee.coded_side_data else {

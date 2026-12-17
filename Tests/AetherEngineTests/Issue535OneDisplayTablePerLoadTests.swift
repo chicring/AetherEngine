@@ -99,4 +99,63 @@ struct Issue535OneDisplayTablePerLoadTests {
         #expect(engine.contains("let observedDisplayCaps = Self.displayCapabilities"))
         #expect(engine.contains("sessionDisplayCaps: sessionDisplayCaps"))
     }
+
+    @Test("Same-source background return rebuild keeps prior DV/HDR capabilities when live read is transiently revoked")
+    func sameSourceBackgroundReturnKeepsPriorCapabilities() {
+        let kept = AetherEngine.backgroundReturnDisplayCapabilities(
+            live: Self.revoked,
+            previousObserved: Self.dvPanel,
+            sameSource: true,
+            inBackgroundReturnWindow: true
+        )
+        #expect(kept == Self.dvPanel)
+
+        let dvOnlyRevoked = DisplayCapabilities(
+            supportsHDR: true, supportsDolbyVision: false, supportsHDR10: true, supportsHLG: true)
+        let keptDV = AetherEngine.backgroundReturnDisplayCapabilities(
+            live: dvOnlyRevoked,
+            previousObserved: Self.dvPanel,
+            sameSource: true,
+            inBackgroundReturnWindow: true
+        )
+        #expect(keptDV == Self.dvPanel)
+    }
+
+    @Test("Different source or outside wake window trusts live display capabilities")
+    func differentSourceOrOutsideWindowUsesLiveRead() {
+        let differentSource = AetherEngine.backgroundReturnDisplayCapabilities(
+            live: Self.revoked,
+            previousObserved: Self.dvPanel,
+            sameSource: false,
+            inBackgroundReturnWindow: true
+        )
+        #expect(differentSource == Self.revoked)
+
+        let outsideWindow = AetherEngine.backgroundReturnDisplayCapabilities(
+            live: Self.revoked,
+            previousObserved: Self.dvPanel,
+            sameSource: true,
+            inBackgroundReturnWindow: false
+        )
+        #expect(outsideWindow == Self.revoked)
+    }
+
+    @Test("invalidatePreservedNativeHostForFreshPlayback drops torn-down AVPlayer shell without wiping URL or display caps")
+    @MainActor
+    func invalidatePreservedNativeHostKeepsSessionContext() throws {
+        let engine = try AetherEngine()
+        let host = NativeAVPlayerHost()
+        engine.nativeHost = host
+        engine.currentAVPlayer = host.avPlayer
+        engine.playbackBackend = .none
+        engine.loadedURL = URL(string: "https://example.com/dv.mkv")
+        engine.sessionObservedDisplayCaps = Self.dvPanel
+
+        engine.invalidatePreservedNativeHostForFreshPlayback()
+
+        #expect(engine.nativeHost == nil)
+        #expect(engine.currentAVPlayer == nil)
+        #expect(engine.loadedURL == URL(string: "https://example.com/dv.mkv"))
+        #expect(engine.sessionObservedDisplayCaps == Self.dvPanel)
+    }
 }

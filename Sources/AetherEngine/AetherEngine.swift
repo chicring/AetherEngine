@@ -1558,6 +1558,21 @@ public final class AetherEngine: ObservableObject {
     /// True between didEnterBackground and didBecomeActive; gates the pause-while-backgrounded teardown
     /// (iOS) and the PiP-closed-while-backgrounded teardown (tvOS). Never set on macOS.
     var isBackgrounded = false
+    /// Timestamp of the most recent background -> foreground transition (`willEnterForeground` /
+    /// `didBecomeActive`). Used to guard same-source background rebuilds against transient
+    /// `AVPlayer.availableHDRModes` / `eligibleForHDRPlayback` revocation in the ~0.7-2.5 s wake
+    /// window (AE#535).
+    var lastForegroundReturnInstant: ContinuousClock.Instant?
+    static let backgroundReturnDisplayGraceSeconds: Double = 3.0
+
+    func isInBackgroundReturnDisplayGraceWindow(now: ContinuousClock.Instant = .now) -> Bool {
+        if isBackgrounded { return true }
+        guard let returnedAt = lastForegroundReturnInstant else { return false }
+        let elapsed = now - returnedAt
+        let seconds = Double(elapsed.components.seconds)
+            + Double(elapsed.components.attoseconds) / 1e18
+        return seconds >= 0 && seconds <= Self.backgroundReturnDisplayGraceSeconds
+    }
     /// Audit CORE-2: didEnterBackground (or a background PiP close) ran while a load or seek was in flight.
     var backgroundActionOwed = false
     /// Audit LIF-101: the generation of the `load()` or `reloadWithAudioOverride` still running. A
@@ -5663,6 +5678,7 @@ public final class AetherEngine: ObservableObject {
         loadedURL = nil
         isCustomSource = false
         customSourceIsSeekable = false
+        lastForegroundReturnInstant = nil
     }
 
     private func loadSession(
@@ -5733,6 +5749,11 @@ public final class AetherEngine: ObservableObject {
                 formatHint: "mpegts"
             )
         }
+        // Capture prior session URL & observed display capabilities before teardown/reset so a
+        // same-source background return rebuild keeps its HDR/DV capability table across the
+        // transient foreground-return revocation window (AE#535).
+        let previousLoadedURL = loadedURL
+        let previousObservedDisplayCaps = sessionObservedDisplayCaps
         // Preserve the NativeAVPlayerHost across native->native reloads so AVKit's system Now-Playing
         // registration survives the seam (issue #15). Captured before stopInternal resets playbackBackend;
         // the SW dispatch branch releases it if this source routes software.
@@ -6068,11 +6089,26 @@ public final class AetherEngine: ObservableObject {
         // AE#493: what this session takes the display to be. Observed while probeTask is in flight,
         // so the format clamp below and the served DV route cannot disagree about the same display.
         let observedDisplayCaps = Self.displayCapabilities
-        let sessionDisplayCaps = observedDisplayCaps.assertingDolbyVision(options.panelPresentsDolbyVision)
+        let sameSourceRebuild = !isCustomSource && previousLoadedURL == url
+        let resolvedObservedDisplayCaps = Self.backgroundReturnDisplayCapabilities(
+            live: observedDisplayCaps,
+            previousObserved: previousObservedDisplayCaps,
+            sameSource: sameSourceRebuild,
+            inBackgroundReturnWindow: isInBackgroundReturnDisplayGraceWindow()
+        )
+        let sessionDisplayCaps = resolvedObservedDisplayCaps.assertingDolbyVision(options.panelPresentsDolbyVision)
+        if resolvedObservedDisplayCaps != observedDisplayCaps {
+            EngineLog.emit(
+                "[DisplayCapabilities] AE#535 same-source background rebuild kept prior table: "
+                + "hdr=\(resolvedObservedDisplayCaps.supportsHDR) dv=\(resolvedObservedDisplayCaps.supportsDolbyVision) "
+                + "(live read hdr=\(observedDisplayCaps.supportsHDR) dv=\(observedDisplayCaps.supportsDolbyVision))",
+                category: .session
+            )
+        }
         EngineLog.emit(
-            "[DisplayCapabilities] observed: hdr=\(observedDisplayCaps.supportsHDR) "
-            + "hdr10=\(observedDisplayCaps.supportsHDR10) hlg=\(observedDisplayCaps.supportsHLG) "
-            + "dv=\(observedDisplayCaps.supportsDolbyVision)"
+            "[DisplayCapabilities] observed: hdr=\(resolvedObservedDisplayCaps.supportsHDR) "
+            + "hdr10=\(resolvedObservedDisplayCaps.supportsHDR10) hlg=\(resolvedObservedDisplayCaps.supportsHLG) "
+            + "dv=\(resolvedObservedDisplayCaps.supportsDolbyVision)"
             + (options.panelPresentsDolbyVision ? " (session dv asserted true)" : ""),
             category: .session
         )
@@ -6705,7 +6741,7 @@ public final class AetherEngine: ObservableObject {
             routingPanelHDR = Self.sessionRoutesAsHDRPanel(
                 panelPresentsHDR: panelHDRAfterHandshake,
                 attemptWhenUnproven: options.attemptsHDRMasterOnUnprovenPanel,
-                displayEligibleForHDR: observedDisplayCaps.supportsHDR,
+                displayEligibleForHDR: resolvedObservedDisplayCaps.supportsHDR,
                 panelRefusedHDRMaster: Self.panelRefusedHDRMaster)
             // AE#667: that acceptance only answers once the panel has arrived. See `unprovenMasterAwaitsSwitchEnd`.
             if Self.unprovenMasterAwaitsSwitchEnd(
@@ -6731,11 +6767,11 @@ public final class AetherEngine: ObservableObject {
                 routingPanelHDR = Self.sessionRoutesAsHDRPanel(
                     panelPresentsHDR: panelHDRAfterHandshake,
                     attemptWhenUnproven: options.attemptsHDRMasterOnUnprovenPanel,
-                    displayEligibleForHDR: observedDisplayCaps.supportsHDR,
+                    displayEligibleForHDR: resolvedObservedDisplayCaps.supportsHDR,
                     panelRefusedHDRMaster: Self.panelRefusedHDRMaster)
             }
             sessionPanelHDRReadout = criteriaPanelReadout
-            sessionObservedDisplayCaps = observedDisplayCaps
+            sessionObservedDisplayCaps = resolvedObservedDisplayCaps
             if routingPanelHDR != panelHDRAfterHandshake {
                 EngineLog.emit(
                     "[DisplayCriteria] panel unproven but HDR-eligible: serving the master and letting "
@@ -6751,7 +6787,7 @@ public final class AetherEngine: ObservableObject {
                     + "\(options.panelIsInHDRMode) panelPresentsDolbyVision=\(options.panelPresentsDolbyVision)"
                     + " (observed: panelReadout="
                     + (criteriaPanelReadout.map { "\($0)" } ?? "suppressed")
-                    + " supportsDolbyVision=\(observedDisplayCaps.supportsDolbyVision))",
+                    + " supportsDolbyVision=\(resolvedObservedDisplayCaps.supportsDolbyVision))",
                     category: .session)
             }
             #if os(iOS) || os(macOS)
@@ -9006,6 +9042,7 @@ public final class AetherEngine: ObservableObject {
         loadedURL = nil
         isCustomSource = false
         customSourceIsSeekable = false
+        lastForegroundReturnInstant = nil
     }
 
     /// Active AVPlayer on the native path, nil on SW path or when idle. Published so hosts driving an

@@ -50,7 +50,10 @@ extension AetherEngine {
                 // reached the output format in that gap, so only a real return forgets the refusal.
                 let returnedFromBackground = self.isBackgrounded
                 self.isBackgrounded = false
-                if returnedFromBackground { Self.clearPanelRefusalOnForegroundReturn() }
+                if returnedFromBackground {
+                    self.lastForegroundReturnInstant = .now
+                    Self.clearPanelRefusalOnForegroundReturn()
+                }
                 self.backgroundActionOwed = false
                 self.noteVideoPresentationToHost()
                 // tvOS has no willEnterForeground observer here; this clears it there (AE#1217).
@@ -68,7 +71,11 @@ extension AetherEngine {
             object: nil, queue: .main
         ) { [weak self] _ in
             DeinterlaceFilter.appInBackground = false
-            Task { @MainActor in self?.restoreServerAfterSuspension() }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.isBackgrounded { self.lastForegroundReturnInstant = .now }
+                self.restoreServerAfterSuspension()
+            }
         }
         retainLifecycleObserver(resumeObserver)
         #endif
@@ -484,7 +491,14 @@ extension AetherEngine {
             + "(backend=\(playbackBackend), state=\(state))",
             category: .engine)
         let teardownStart = DispatchTime.now()
-        stopInternal(resetDisplayCriteria: false, keepNativeHost: true, keepCustomReader: true)
+        // AE#1095: 后台销毁属于同一媒体暂停后的临时挂起而非换片，使用 .sessionStopped 保留本地分段缓存，
+        // 回前台重载同源时可直接复用磁盘分段、避免从远端冷重启。
+        stopInternal(
+            resetDisplayCriteria: false,
+            keepNativeHost: true,
+            keepCustomReader: true,
+            cacheCleanupReason: .sessionStopped
+        )
         closeLiveIngestForBackground()
         releaseRemoteHLSStandInForBackground()
         // Session torn down; host will reload + repause on foreground return.
@@ -622,7 +636,12 @@ extension AetherEngine {
             == .step(.perform(.teardownVideo)) {
             EngineLog.emit("[AetherEngine] background grace assertion expired early, synchronous teardown (#127)", category: .engine)
             captureBackgroundTeardownSelection()   // #357, as in teardownVideoForBackground
-            stopInternal(resetDisplayCriteria: false, keepNativeHost: true, keepCustomReader: true)
+            stopInternal(
+                resetDisplayCriteria: false,
+                keepNativeHost: true,
+                keepCustomReader: true,
+                cacheCleanupReason: .sessionStopped
+            )
             closeLiveIngestForBackground()
             releaseRemoteHLSStandInForBackground()
             state = .paused
@@ -645,6 +664,22 @@ extension AetherEngine {
     }
     #endif
     #endif
+
+    /// Releases a background-preserved `NativeAVPlayerHost` shell (`AVPlayer` + `AVPlayerLayer`)
+    /// while keeping `loadedURL`, `sessionObservedDisplayCaps`, and any parked segment cache intact.
+    /// Call before rebuilding a background-torn-down HDR/Dolby Vision session so iOS creates a fresh
+    /// hardware color/compositor context instead of reusing a pre-suspension player shell.
+    @MainActor
+    public func invalidatePreservedNativeHostForFreshPlayback() {
+        guard playbackBackend == .none, let host = nativeHost else { return }
+        EngineLog.emit(
+            "[AetherEngine] background rebuild: releasing preserved native host for fresh HDR/DV color context",
+            category: .engine
+        )
+        host.tearDown()
+        nativeHost = nil
+        currentAVPlayer = nil
+    }
 
     /// AE#1217: bind the native session's port again if the suspension took it, or rebuild the session
     /// when the port is gone for good. A live listener costs one getsockname.
