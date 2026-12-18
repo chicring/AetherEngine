@@ -154,4 +154,55 @@ struct FabricatedRangeOriginTests {
         #expect(FabricatedRangeOrigins.caughtRecently(url, within: 60, now: at.addingTimeInterval(30)))
         #expect(!FabricatedRangeOrigins.caughtRecently(url, within: 60, now: at.addingTimeInterval(61)))
     }
+
+    @Test("a promoted standby keeps its range probe so an honest origin is never shifted or flagged",
+          .timeLimit(.minutes(2)))
+    func promotedStandbyPreservesRangeProbeOnHonestOrigin() async throws {
+        final class RaceState: @unchecked Sendable {
+            let lock = NSLock()
+            var refillAttempts = 0
+            var nextDelayUs: useconds_t = 0
+        }
+        let refillStart = AVIOReader.persistentRangeBytes - Int64(AVIOReader.rangeCheckBytes)
+        let state = RaceState()
+        let serverMaybe = ThrottledOriginServer(
+            totalSize: Self.size,
+            throttleUs: 0,
+            patternedBody: true,
+            firstByteDelayUs: { isSuffix in
+                guard !isSuffix else { return 0 }
+                state.lock.lock(); defer { state.lock.unlock() }
+                return state.nextDelayUs
+            },
+            respondEx: { _, start, _, _, isSuffix in
+                guard !isSuffix else { return nil }
+                state.lock.lock(); defer { state.lock.unlock() }
+                if start == refillStart {
+                    state.refillAttempts += 1
+                    // Attempt 1 waits past the witness delay so it is parked on standby;
+                    // attempt 2 (its replacement) waits longer so attempt 1 wins the race and is promoted.
+                    state.nextDelayUs = (state.refillAttempts == 1) ? 450_000 : 1_500_000
+                } else {
+                    state.nextDelayUs = 0
+                }
+                return nil
+            }
+        )
+        let server = try #require(serverMaybe)
+        defer { server.stop() }
+        let url = URL(string: "http://127.0.0.1:\(server.port)/honest-standby-958.bin")!
+        let reader = AVIOReader(url: url, connStallTimeout: 0.8, windowHighWater: 64 * 1024 * 1024)
+        defer { reader.markClosed(); reader.close() }
+        try reader.open()
+
+        let limit = AVIOReader.persistentRangeBytes * 2 + 4 * 1024 * 1024
+        let result = readForward(reader, limit: limit)
+        let attempts = state.lock.withLock { state.refillAttempts }
+        #expect(attempts >= 2, "expected standby hedge race on refill, got \(attempts) attempts")
+        #expect(result.wrongAt == nil, "promoted standby shifted bytes at \(result.wrongAt ?? -1)")
+        #expect(!result.failed, "honest origin failed at \(result.read)")
+        #expect(result.read >= limit)
+        #expect(!FabricatedRangeOrigins.caughtRecently(url, within: 60),
+                "honest origin was falsely flagged as fabricating ranges after standby promotion")
+    }
 }

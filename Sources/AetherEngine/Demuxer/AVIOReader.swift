@@ -990,8 +990,13 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private var standbyTransfer: (any PersistentTransfer)?
     private var standbyGeneration = 0
     private var standbyOffset: Int64 = 0
+    private var standbyTarget: Int64 = 0
     private var standbyRangeEnd: Int64?
     private var standbyStartedAt = DispatchTime.now()
+    /// AE#958: carries the parked generation's overlap check so a standby promotion restores
+    /// both the generation and its probe, instead of appending the 4 KB check overlap into the
+    /// window and shifting every later byte off the real file offset. winCond-guarded.
+    private var standbyRangeProbe: RangeHonestyProbe?
     /// Bumped when a standby takes the link over. The read loop's fast-stall clock can span a
     /// promotion (the parked generation restores its own number to `connGeneration`, which may
     /// equal the generation the clock was armed on), so it re-arms on this as well as on the
@@ -1003,6 +1008,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private func evictStandbyLocked() -> (any PersistentTransfer)? {
         let evicted = standbyTransfer
         standbyTransfer = nil
+        standbyTarget = 0
+        standbyRangeProbe = nil
         return evicted
     }
     /// Caller holds winCond. Parks `transfer` (the generation's still-live connection) into the
@@ -1012,8 +1019,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// so on a slow origin the slot keeps the request with the most flight time invested.
     /// `parked` reports whether this generation actually took the slot.
     private func parkStandbyLocked(transfer: any PersistentTransfer, generation: Int,
-                                   offset: Int64, rangeEnd: Int64?,
-                                   startedAt: DispatchTime)
+                                   offset: Int64, target: Int64, rangeEnd: Int64?,
+                                   startedAt: DispatchTime,
+                                   rangeProbe: RangeHonestyProbe?)
         -> (toCancel: (any PersistentTransfer)?, parked: Bool) {
         if standbyTransfer != nil {
             let standbyAge = Double(DispatchTime.now().uptimeNanoseconds
@@ -1026,8 +1034,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         standbyTransfer = transfer
         standbyGeneration = generation
         standbyOffset = offset
+        standbyTarget = target
         standbyRangeEnd = rangeEnd
         standbyStartedAt = startedAt
+        standbyRangeProbe = rangeProbe
         return (evicted, true)
     }
     /// A parked generation's lease: unanswered after `connStallTimeout` it is finally cancelled.
@@ -1044,6 +1054,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             return
         }
         standbyTransfer = nil
+        standbyTarget = 0
+        standbyRangeProbe = nil
         winCond.unlock()
         transfer.cancelTransfer()
         transfer.releaseOriginTicket()
@@ -1061,7 +1073,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         guard generation == standbyGeneration, let parked = standbyTransfer else {
             return (nil, 0, false)
         }
+        let parkedTarget = standbyTarget
+        let parkedRangeProbe = standbyRangeProbe
         standbyTransfer = nil
+        standbyTarget = 0
+        standbyRangeProbe = nil
         // The standby wins only while the current generation has not won the link itself — no
         // successful (2xx) response, no first byte. A REFUSED current (429/509/4xx) does not count
         // as answered: it lost the race, and dropping the standby over it would cancel the one
@@ -1075,8 +1091,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         activeTransfer = parked
         connGeneration = generation
         connRequestedOffset = standbyOffset
+        connTarget = parkedTarget
         connRangeEnd = standbyRangeEnd
         connStartedAt = standbyStartedAt
+        rangeProbe = parkedRangeProbe
         connEnded = false
         connEndedByBackpressure = false
         connEndedAtRangeEnd = false
@@ -1309,6 +1327,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// did, and the checks that need the REQUESTED offset (a 200 that ignored Range, the size
     /// derived from a from-zero response) must not read the window's start instead. winCond-guarded.
     private var connRequestedOffset: Int64 = 0
+    /// Logical window target offset for the live connection (distinct from `connRequestedOffset`
+    /// when `rangeProbe` pulls the network request 4 KB early). winCond-guarded.
+    private var connTarget: Int64 = 0
     /// AE#958: the overlap check riding on the current generation, when its request was moved into
     /// bytes already held (see `RangeHonestyProbe`). winCond-guarded.
     private var rangeProbe: RangeHonestyProbe?
@@ -2214,9 +2235,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 // still holds its slot.
                 if Date().timeIntervalSince(lastHedgeIssue) >= 0.5 {
                     lastHedgeIssue = Date()
-                    let offset = connRequestedOffset
+                    let target = connTarget
                     winCond.unlock()
-                    startPersistentConnection(at: offset)
+                    startPersistentConnection(at: target)
                     winCond.lock()
                     continue
                 }
@@ -2848,6 +2869,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let transfer = activeTransfer
         activeTransfer = nil
         let parked = evictStandbyLocked()
+        rangeProbe = nil
         window.removeAll()
         // #281: both spans hold real bytes (up to headSpanMaxBytes + tailPrefetchBytes), so they
         // are released with the window rather than living until the reader is deallocated.
@@ -5025,8 +5047,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let oldFirstDataSeen = connFirstDataSeen
         let oldConnEnded = connEnded
         let oldOffset = connRequestedOffset
+        let oldTarget = connTarget
         let oldRangeEnd = connRangeEnd
         let oldStartedAt = connStartedAt
+        let oldRangeProbe = (rangeProbe?.generation == oldGeneration) ? rangeProbe : nil
         let generation = issueGeneration()
         connHeaderRevision = requestHeaderStore?.revision ?? 0
         // AE#958: ask a few KB early when those KB are already held, so the answer can be checked
@@ -5096,6 +5120,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             winStart = target
         }
         connRequestedOffset = offset
+        connTarget = target
         let askAsJoin = isLive && liveOffsetsUnsatisfiable
         connEnded = false
         connEndedByBackpressure = false
@@ -5137,16 +5162,16 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         var toCancel: (any PersistentTransfer)? = nil
         var cancelOldTransfer = true
         if let oldTransfer, !isLive, !heldConnectionEnabled, !oldFirstDataSeen, !oldConnEnded,
-           offset == oldOffset, !originRequiresSerialRequests {
+           offset == oldOffset, target == oldTarget, !originRequiresSerialRequests {
             let parked = parkStandbyLocked(transfer: oldTransfer, generation: oldGeneration,
-                                           offset: oldOffset, rangeEnd: oldRangeEnd,
-                                           startedAt: oldStartedAt)
+                                           offset: oldOffset, target: oldTarget, rangeEnd: oldRangeEnd,
+                                           startedAt: oldStartedAt, rangeProbe: oldRangeProbe)
             toCancel = parked.toCancel
             parkedOld = parked.parked
             // Parked or not, the slot owns the outgoing transfer's fate: a refused park returns
             // the transfer itself as `toCancel`, so it is never cancelled twice.
             cancelOldTransfer = false
-        } else if standbyTransfer != nil, offset != standbyOffset {
+        } else if standbyTransfer != nil, (offset != standbyOffset || target != standbyTarget) {
             toCancel = evictStandbyLocked()
         }
         winCond.broadcast()
@@ -5418,10 +5443,16 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // still on the link, so the slot stays spent until it answers or its lease expires.
         let parkable = !isLive && !sawData && !heldConnectionEnabled
             && !originRequiresSerialRequests
+        let parkedProbe = (rangeProbe?.generation == generation) ? rangeProbe : nil
+        if rangeProbe?.generation == generation {
+            rangeProbe = nil
+        }
         let parked = parkable
             ? parkStandbyLocked(transfer: transfer, generation: generation,
-                                offset: connRequestedOffset, rangeEnd: connRangeEnd,
-                                startedAt: connStartedAt)
+                                offset: connRequestedOffset, target: connTarget,
+                                rangeEnd: connRangeEnd,
+                                startedAt: connStartedAt,
+                                rangeProbe: parkedProbe)
             : (toCancel: nil, parked: false)
         winCond.broadcast()
         winCond.unlock()
@@ -5869,6 +5900,12 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             tailSpan = nil
             fileSize = 0
             adoptedWarmSize = nil
+            if rangeProbe?.generation == generation {
+                rangeProbe = nil
+                if window.isEmpty {
+                    winStart = requestedOffset
+                }
+            }
         }
         if generation == connGeneration, isOK, openContentType == nil {
             openContentType = http.value(forHTTPHeaderField: "Content-Type")
@@ -6010,7 +6047,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // completing) leaves the slot silently: it was never judged, so there is nothing to
         // charge, and its ticket was already returned by the delegate's completion.
         let wasStandby = !isCurrentGen && generation == standbyGeneration && standbyTransfer != nil
-        if wasStandby { standbyTransfer = nil }
+        if wasStandby {
+            standbyTransfer = nil
+            standbyTarget = 0
+            standbyRangeProbe = nil
+        }
         if isCurrentGen {
             connURLFailureCode = SourceNetworkDiagnostics.urlErrorCode(error)
             recordTransportFailure(error)
