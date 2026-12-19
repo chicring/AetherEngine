@@ -20,12 +20,6 @@ protocol HLSSegmentProvider: AnyObject {
     /// Default forwards to `mediaSegment(at:)` without ever signalling.
     func mediaSegment(at index: Int, onSlow: (@Sendable () -> Void)?) -> Data?
 
-    /// Same contract for the EXT-X-MAP init segment: a remote-source start or resume keeps the
-    /// producer positioning while AVPlayer's map request already burns through its -12889
-    /// window ("No response for map"), and three of those fail the item before a byte of init
-    /// ever existed. Default forwards to `initSegment()` without ever signalling.
-    func initSegment(onSlow: (@Sendable () -> Void)?) -> Data?
-
     /// As above, but a VOD segment that is still being written may come back as a reader over it,
     /// which the server sends chunk by chunk (`LoadOptions.progressiveSegmentDelivery`). Default
     /// wraps `mediaSegment(at:onSlow:)`.
@@ -212,7 +206,6 @@ extension HLSSegmentProvider {
     }
 
     func mediaSegment(at index: Int, onSlow: (@Sendable () -> Void)?) -> Data? { mediaSegment(at: index) }
-    func initSegment(onSlow: (@Sendable () -> Void)?) -> Data? { initSegment() }
     func mediaSegmentSource(at index: Int, onSlow: (@Sendable () -> Void)?) -> SegmentSource? {
         mediaSegment(at: index, onSlow: onSlow).map { .data($0) }
     }
@@ -898,16 +891,37 @@ final class HLSLocalServer: @unchecked Sendable {
         if shouldStop || port == 0 { stateLock.unlock(); return false }
         // Probed under the lock: the accept loop marks the loss under it before it closes the fd, so the
         // number cannot belong to another socket while it is read here.
-        let lost = listenerLost || !Self.stillBound(listenFd, port: port)
+        var lost = listenerLost || !Self.stillBound(listenFd, port: port)
         let oldPort = port
+        let probedGeneration = listenGeneration
         if lost {
             listenerLost = true
             // The old loop leaves at its next generation check and closes its own fd.
             listenGeneration &+= 1
             listenFd = -1
         }
-        let rebindGeneration = listenGeneration
+        var rebindGeneration = listenGeneration
         stateLock.unlock()
+
+        // On real iOS suspension, XNU marks the listener socket defunct without invalidating getsockname(),
+        // so stillBound() still reports true while AVPlayer gets ECONNREFUSED (-1004). Verify with a
+        // non-blocking loopback connect outside the lock before trusting the listener.
+        if !lost, !Self.isLoopbackPortAccepting(port: oldPort) {
+            stateLock.lock()
+            if shouldStop || port == 0 { stateLock.unlock(); return false }
+            guard listenGeneration == probedGeneration else {
+                let alive = !listenerLost && port != 0
+                stateLock.unlock()
+                return alive
+            }
+            lost = true
+            listenerLost = true
+            listenGeneration &+= 1
+            listenFd = -1
+            rebindGeneration = listenGeneration
+            stateLock.unlock()
+        }
+
         guard lost else { return true }
         do {
             try bindAndListen(port: oldPort, rebindGeneration: rebindGeneration)
@@ -924,6 +938,45 @@ final class HLSLocalServer: @unchecked Sendable {
                            + "again (\(error)); the session needs a new server", category: .hlsServer)
             return false
         }
+    }
+
+    /// Non-blocking loopback connect probe to catch iOS defunct listeners that still pass `getsockname`.
+    static func isLoopbackPortAccepting(port: UInt16) -> Bool {
+        guard port != 0 else { return false }
+        let probeFd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard probeFd >= 0 else { return true }
+        defer { close(probeFd) }
+
+        var on: Int32 = 1
+        _ = setsockopt(probeFd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        let flags = fcntl(probeFd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(probeFd, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+        let result = withUnsafePointer(to: &addr) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(probeFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if result == 0 { return true }
+        let err = errno
+        if err == ECONNREFUSED { return false }
+        guard err == EINPROGRESS else { return true }
+
+        var pfd = pollfd(fd: probeFd, events: Int16(POLLOUT), revents: 0)
+        let ready = poll(&pfd, 1, 50)
+        guard ready > 0 else { return true }
+        var soErr: Int32 = 0
+        var soErrLen = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(probeFd, SOL_SOCKET, SO_ERROR, &soErr, &soErrLen) == 0 else { return true }
+        return soErr == 0
     }
 
     /// Whether `fd` is still the socket bound to `port`. A reclaimed socket fails every socket call with
@@ -1591,32 +1644,7 @@ final class HLSLocalServer: @unchecked Sendable {
 
         case "/init.mp4":
             noteMediaRequest(peer: peer)
-            // The map request burns through the same ~3.5 s -12889 window as a media segment
-            // ("No response for map"), but the init fetch can block for tens of seconds while a
-            // remote-source producer is still positioning. Emit the early chunked header on the
-            // same threshold so a slow init rides out AVPlayer's watchdog instead of dying on it.
-            let early = EarlyHeaderState()
-            let data = provider?.initSegment(onSlow: { [weak self] in
-                guard let self, early.markSentOnce() else { return }
-                EngineLog.emit(
-                    "[HLSLocalServer] init.mp4: slow serve, sending early chunked header",
-                    category: .hlsServer)
-                _ = self.writeAll(fd: fd,
-                                  data: Self.chunkedResponseHeader(contentType: "video/mp4"),
-                                  path: "\(normalizedPath) [early header]")
-            }) ?? Data()
-            if early.wasSent {
-                guard !data.isEmpty else {
-                    // Headers are committed; abort so AVPlayer sees a truncated transfer
-                    // and retries, instead of a cacheable empty 200.
-                    EngineLog.emit(
-                        "[HLSLocalServer] init.mp4: early-header serve missed; "
-                        + "closing connection for AVPlayer retry",
-                        category: .hlsServer)
-                    return false
-                }
-                return sendChunkedBody(fd: fd, path: normalizedPath, data: data)
-            }
+            let data = provider?.initSegment() ?? Data()
             if data.isEmpty {
                 return send404(fd: fd, path: normalizedPath,
                                reason: "init.mp4 empty (provider not ready?)")
@@ -1655,8 +1683,7 @@ final class HLSLocalServer: @unchecked Sendable {
                         return responseWritten
                     }
                     // File-backed fast path: stream page cache -> socket without Data materialization.
-                    func fileBackedServe(_ url: URL?) -> Bool? {
-                        guard let url else { return nil }
+                    if let url = provider?.mediaSegmentURL(at: index) {
                         let outcome = send200File(fd: fd, path: normalizedPath,
                                                   fileURL: url,
                                                   contentType: "video/mp4",
@@ -1670,19 +1697,6 @@ final class HLSLocalServer: @unchecked Sendable {
                         case .retry: return outcome.writeSucceeded
                         }
                     }
-                    // This is the sole target declaration for this HTTP request. All later retries
-                    // only read the cache; another request may have sought elsewhere meanwhile.
-                    if let response = fileBackedServe(provider?.mediaSegmentURL(at: index)) {
-                        return response
-                    }
-                    // progressive VOD serve: a cache miss whose segment is still being produced is
-                    // streamed from the staging file per flushed fragment (upstream inProgress /
-                    // ProgressiveSegmentReader) instead of blocking on the whole segment. Range
-                    // requests keep the legacy path: a byte range into a file still growing is not
-                    // a progressively servable fetch, so they take the blocking whole-segment
-                    // fetch and the range is applied by the responder afterwards.
-                    let requestLines = text.components(separatedBy: "\r\n")
-                    let wantsRange = Self.requestHeader(named: "range", in: requestLines) != nil
                     // #93 round 3: a serve outliving the provider's slow threshold (wedge-window
                     // restart, 25-50 s worst case) emits response headers NOW as a chunked
                     // transfer; the body follows when the segment lands. Without this, AVPlayer's
@@ -1692,28 +1706,15 @@ final class HLSLocalServer: @unchecked Sendable {
                     // Waiting on the producer only, never while writing: a write blocked on a
                     // consumer that stopped reading is the dead loader the stall ladder replaces.
                     beginWaitingMediaServe(fd)
-                    let source: SegmentSource? = {
-                        if wantsRange {
-                            return provider?.mediaSegment(at: index, onSlow: { [weak self] in
-                                guard let self, early.markSentOnce() else { return }
-                                EngineLog.emit(
-                                    "[HLSLocalServer] seg\(index): slow serve, sending early chunked header",
-                                    category: .hlsServer)
-                                _ = self.writeAll(fd: fd,
-                                                  data: Self.chunkedResponseHeader(contentType: "video/mp4"),
-                                                  path: "\(normalizedPath) [early header]")
-                            }).map { .data($0) }
-                        }
-                        return provider?.mediaSegmentSource(at: index, onSlow: { [weak self] in
-                            guard let self, early.markSentOnce() else { return }
-                            EngineLog.emit(
-                                "[HLSLocalServer] seg\(index): slow serve, sending early chunked header",
-                                category: .hlsServer)
-                            _ = self.writeAll(fd: fd,
-                                              data: Self.chunkedResponseHeader(contentType: "video/mp4"),
-                                              path: "\(normalizedPath) [early header]")
-                        })
-                    }()
+                    let source = provider?.mediaSegmentSource(at: index, onSlow: { [weak self] in
+                        guard let self, early.markSentOnce() else { return }
+                        EngineLog.emit(
+                            "[HLSLocalServer] seg\(index): slow serve, sending early chunked header",
+                            category: .hlsServer)
+                        _ = self.writeAll(fd: fd,
+                                          data: Self.chunkedResponseHeader(contentType: "video/mp4"),
+                                          path: "\(normalizedPath) [early header]")
+                    })
                     endWaitingMediaServe(fd)
                     // A segment being written: commit the chunked header (unless the slow-serve
                     // signal already did) and send each fragment as it lands. An abandoned segment

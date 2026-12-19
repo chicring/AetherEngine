@@ -2586,8 +2586,6 @@ extension AetherEngine {
         var valveGrantedUntil: DispatchTime? = nil
         let anchorGraceUntil = DispatchTime.now()
             + (link?.anchorGraceSeconds ?? SideReaderLinkPolicy.anchorGraceSeconds)
-        /// Startup-rule holds are logged once per session, not per poll.
-        var startupHoldLogged = false
         var parkLogged = false
         var timeBaseCache: [Int32: AVRational] = [:]
         var totalCues = 0
@@ -2603,16 +2601,7 @@ extension AetherEngine {
                 guard let waited = await SideReaderLoop.yieldLink(
                     link, valveGrantedUntil: &valveGrantedUntil,
                     inAnchorGrace: { DispatchTime.now() < anchorGraceUntil },
-                    playhead: { await MainActor.run { [weak self] in self?.sourceTime } },
-                    onWaitStart: {
-                        if !startupHoldLogged, link.isHoldingForStartup() {
-                            startupHoldLogged = true
-                            EngineLog.emit(
-                                "[AetherEngine] native subtitle readers holding the link "
-                                + "for playback startup",
-                                category: .engine)
-                        }
-                    })
+                    playhead: { await MainActor.run { [weak self] in self?.sourceTime } })
                 else { break readLoop }
                 if let fresh = waited.playhead { playheadSnapshot = fresh }
                 if waited.tookValve {

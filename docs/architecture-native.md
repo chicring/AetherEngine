@@ -32,7 +32,7 @@ Contents:
 - [Native route variants](#native-route-variants): remote HLS bypass, HLS ingest, MPEG-DASH
 - [Trick play and scrub stills](#trick-play-and-scrub-stills)
 - [Subtitle cue pipeline](#subtitle-cue-pipeline): harvest, prefetch, PGS ends, holes, landings
-- [Audio routes and object audio](#audio-routes-and-object-audio)
+- [Audio routes and object audio](#audio-routes-and-object-audio) and [audio route lines](#audio-route-lines)
 - [App backgrounding](#app-backgrounding)
 - [Now Playing routes](#now-playing-routes)
 - [Source connections](#source-connections)
@@ -974,6 +974,19 @@ Terms in the table: JOC is the object-audio extension of E-AC-3 (Atmos in stream
 
 See [TrueHD Atmos with heights](formats.md#truehd-atmos-with-heights) and [DTS:X with heights](formats.md#dtsx-with-heights).
 
+### Audio route lines
+
+**The route is never read on the main actor for a log line.** The `audioRoute` lines (native `readyToPlay` and `settled`, the software session start, every route, rendering-mode and spatial change), the `otherAudio` and `silenceHint` fields of the interruption lines, and the route counts the native downmix warnings compare against all go through `AudioRouteDescription.readQueue`, one serial utility queue.
+
+The reason is the audio server. Every `AVAudioSession` getter is a synchronous XPC call to it, and right after a load or a return to the foreground the HDMI or AirPlay route is renegotiating. Field hang reports caught the main thread blocked 2.5 to 5.5 s in these reads, mostly on Apple TV 4K (AE#1287).
+
+The queue is serial, so one read is outstanding at a time and the lines keep their order. Use `AudioRouteDescription.log` for a new route line, and `AudioRouteDescription.channels()` when code needs the counts.
+
+Two reads that steer playback follow the same rule. They go through one shared cache, `AudioRouteDescription.routeCache`. It reads the ports and the output latency on that queue, holds them in memory and reads again on every route change. It is first filled at engine setup.
+
+- **`AtmosOutputActivator`** takes the route's ports from the cache, so a play right after attach still starts the silent Atmos stream inside that call. It runs again whenever a read lands, which is how it follows a route change. Before the very first read the route counts as empty and the stream stays off, as for a route in transition.
+- **The renderer's clock start** (`AudioOutput`) needs the route's output latency to choose a start on the host clock or an unscheduled one. It takes it from the cache. When the renderer session goes active, `applyRendererAudioSession` stores the active session's value, and a read queued before that cannot overwrite it. With no value yet the start is unscheduled, which is correct on every route.
+
 ## App backgrounding
 
 ### Background audio (iOS)
@@ -1058,6 +1071,7 @@ The engine publishes the system Now-Playing card and answers the remote commands
 **Session hosts.**
 
 - The AVPlayer audio host owns its session unconditionally (exposed as `audioNowPlayingSession`). It keeps the overlay bound to the app across a background pause and carries `externalMetadata`.
+- A preloaded next track keeps that session (AE#1288). It waits as a second item on the host's `AVQueuePlayer` with its own Now Playing info, so the card only changes its content at the join. A fallback load reuses the same host, so the session stays too. Only a media services reset builds a new host and session. On the FFmpeg audio host the engine swaps the shared center's dictionary at the crossing.
 - The native video host creates one only with `ownsVideoNowPlayingSession`, read when the host is created. The video player also serves `AVPlayerViewController` hosts, and AVKit owns Now Playing there through its own private registration. A session claimed underneath AVKit costs that host its card and its working transport commands, so it is the host's call.
 - That session lives on `NativeAVPlayerHost`, so it survives native-to-native reloads (issue #15). The identity staged with `setNowPlayingInfo(_:)` is replayed onto every fresh `AVPlayerItem` (readiness-gate master reloads, media fallback, in-place PiP swaps).
 

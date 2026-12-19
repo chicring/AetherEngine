@@ -59,19 +59,6 @@ public actor FrameExtractor: StillSource {
     private var currentToken: CancelToken?
     private var boundedCancellation: ProbeCancellation?
 
-    /// The thumbnail decode currently on the queue, if any. A scrub request whose
-    /// target lands within `thumbnailReuseSeconds` of the in-flight target awaits the
-    /// SAME decode instead of cancelling it: jitter across a bucket boundary used to
-    /// abort one remote seek and start another on every wobble.
-    private var inFlightThumbnail: (seconds: Double, targetWidth: Int, token: CancelToken, task: Task<StillOutcome, Never>)?
-
-    /// How far from a stored or in-flight thumbnail a scrub request may sit and still be
-    /// served by it. A finger on a touchscreen jitters by seconds; the preview card only
-    /// needs a nearby representative frame, and every avoided miss is a remote seek plus
-    /// a megabyte-scale pull that never reaches the user's eye as a distinct image.
-    /// Var, not let, so tests and hosts can A/B it.
-    public nonisolated(unsafe) static var thumbnailReuseSeconds: Double = 5.0
-
     /// Set by `shutdown()`. Once true, the extractor refuses further
     /// work instead of lazily reopening a closed context.
     private var isShutDown = false
@@ -247,8 +234,7 @@ public actor FrameExtractor: StillSource {
     // MARK: - Public API
 
     public func thumbnail(at seconds: Double, maxWidth: Int = 320) async -> CGImage? {
-        await produce(at: seconds, mode: .thumbnail, targetWidth: maxWidth, maxSize: nil,
-                      allowNearbyReuse: true).image
+        await produce(at: seconds, mode: .thumbnail, targetWidth: maxWidth, maxSize: nil).image
     }
 
     /// Same still as `thumbnail(at:maxWidth:)`, but says whether a missing image yielded to a starved
@@ -375,7 +361,6 @@ public actor FrameExtractor: StillSource {
         idleTask?.cancel()
         isShutDown = true
         currentToken?.cancel()
-        inFlightThumbnail = nil
         boundedCancellation?.cancel()
         boundedCancellation = nil
         cache.clear()
@@ -386,27 +371,11 @@ public actor FrameExtractor: StillSource {
 
     // MARK: - Core
 
-    private func produce(at seconds: Double, mode: FrameMode, targetWidth: Int, maxSize: CGSize?,
-                         allowNearbyReuse: Bool = false) async -> StillOutcome {
+    private func produce(at seconds: Double, mode: FrameMode, targetWidth: Int, maxSize: CGSize?) async -> StillOutcome {
         // Audit BIT-105: a 0/0 scrub fraction or `CMTime.indefinite.seconds` is a host bug, not a position.
         guard !isShutDown, seconds.isFinite, seconds >= 0 else { return .unavailable }
         // Cancelled or superseded is not a failed still: a caller that keeps sampling asks again.
         guard !Task.isCancelled else { return .yielded }
-        // A nearby thumbnail decode already running owns this request too: awaiting its task does
-        // not restart the remote seek, and if the caller is superseded the decode still finishes
-        // into the cache, where the next nearby request lands instantly. Checked before the
-        // preceding decode is retired below, or that retirement would cancel the very task reused.
-        // Scoped to interactive `thumbnail(at:)` (`allowNearbyReuse`); `thumbnailOutcome` keeps
-        // exact point sampling for callers such as `PictureAreaScanner`.
-        if allowNearbyReuse, mode == .thumbnail,
-           let inFlight = inFlightThumbnail,
-           inFlight.targetWidth == targetWidth,
-           !inFlight.token.isCancelled,
-           abs(inFlight.seconds - seconds) <= Self.thumbnailReuseSeconds,
-           cache.get(mode: mode, seconds: seconds, targetWidth: targetWidth, maxSize: maxSize) == nil {
-            let outcome = await inFlight.task.value
-            return Task.isCancelled ? .yielded : outcome
-        }
         // A valid request owns the scrub intent even when its image is already cached or it
         // yields to playback. Retire the preceding decode before either early return.
         currentToken?.cancel()
@@ -421,15 +390,6 @@ public actor FrameExtractor: StillSource {
         if let hit = cache.get(mode: mode, seconds: seconds, targetWidth: targetWidth, maxSize: maxSize) {
             return .image(hit)
         }
-        if allowNearbyReuse, mode == .thumbnail {
-            // Reuse window: a decoded frame a few seconds off is a better preview than a
-            // spinner while a near-identical neighbour is fetched remotely. Checked before
-            // the yield gate because it consumes no link at all.
-            if let near = cache.nearestThumbnail(to: seconds, within: Self.thumbnailReuseSeconds,
-                                                 targetWidth: targetWidth) {
-                return .image(near)
-            }
-        }
         // Elective thumbnails/previews yield to a starved playback pipeline (snapshots are deliberate
         // one-shot user actions and stay ungated). Checked after the cache: hits are free.
         if mode.isElective, yieldWhile?() == true {
@@ -437,27 +397,6 @@ public actor FrameExtractor: StillSource {
                            category: .swPlayback, level: .verbose)
             return .yielded
         }
-        if allowNearbyReuse, mode == .thumbnail {
-            let task = Task<StillOutcome, Never> { [weak self] in
-                guard let self else { return .unavailable }
-                return await self.decodeAndCache(
-                    at: seconds, mode: mode, targetWidth: targetWidth,
-                    maxSize: maxSize, token: token
-                )
-            }
-            inFlightThumbnail = (seconds: seconds, targetWidth: targetWidth, token: token, task: task)
-            let outcome = await task.value
-            if inFlightThumbnail?.token === token { inFlightThumbnail = nil }
-            return Task.isCancelled ? .yielded : outcome
-        }
-        return await decodeAndCache(
-            at: seconds, mode: mode, targetWidth: targetWidth, maxSize: maxSize, token: token)
-    }
-
-    private func decodeAndCache(
-        at seconds: Double, mode: FrameMode, targetWidth: Int,
-        maxSize: CGSize?, token: CancelToken
-    ) async -> StillOutcome {
         let context = self.context
         let result = await withTaskCancellationHandler {
             await runOnQueue { () -> FrameResult in

@@ -129,7 +129,7 @@ final class SegmentCache: @unchecked Sendable {
     private var _lastFailure: SessionCacheFailureReason?
     private var _lastCleanupReason: SessionCacheCleanupReason?
     private var _lastCleanupResult: SessionCacheCleanupResult = .notRun
-    /// Declared once per segment request by the provider; non-monotonic (backward scrub is valid).
+    /// Declared by provider at top of each mediaSegment(at:); non-monotonic (backward scrub is valid).
     private var currentTargetIndex: Int = -1
 
     /// Lowest index of the consumer's current uninterrupted fetch sequence, and the highest index it has
@@ -1102,16 +1102,6 @@ final class SegmentCache: @unchecked Sendable {
         condition.unlock()
     }
 
-    /// Whether a segment is currently being written to staging (registered by beginInProgress,
-    /// not yet adopted). A seek-target re-anchor must not tear down a producer mid-write on the
-    /// strength of peekURL==nil alone — peekURL only sees adopted entries, so an in-flight write
-    /// looks non-resident and would be re-anchored, abandoning a serve already draining it.
-    func isInProgress(index: Int) -> Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        return inProgress[index] != nil
-    }
-
     /// The muxer wrote fragment bytes to a staging file. Wakes a progressive reader at once rather
     /// than at its next poll.
     func noteStagingGrew() {
@@ -1145,6 +1135,7 @@ final class SegmentCache: @unchecked Sendable {
         defer { stagingProgressWaiters -= 1 }
         _ = condition.wait(until: Date().addingTimeInterval(timeout))
     }
+
     enum InProgressState: Equatable {
         case writing
         case sealed(bytes: Int)

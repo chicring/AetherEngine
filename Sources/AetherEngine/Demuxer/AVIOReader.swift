@@ -781,22 +781,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     // CDN stall threshold: no bytes for this long triggers reconnect. Instance-captured (see
     // `connStallTimeout`) so tests can shorten it; the shipped value is this one.
     private static let connStallTimeoutDefault: TimeInterval = 20
-    // The faster, demand-side ladder. Field case: an edge that answers the range and then
-    // drips — a few KB every couple of seconds — re-arms the delivery-gap watchdog (#309)
-    // on every drip while the read starves; one such stall cost 153 s against a 20 s gap
-    // threshold. While a read cannot be served, a generation that has moved the window
-    // frontier less than `fastStallMinDelivery` within `fastStallTimeout` is rebuilt rather
-    // than waited out. The frontier only grows on live-connection appends — resident spans,
-    // the detour cache and tail prefetches never touch it — so the meter reads the one thing
-    // that matters: what this connection delivered to this read. A "window cannot serve"
-    // clock would reset on every drip that lands exactly at the read position; a delivery
-    // floor does not.
-    private static let fastStallTimeout: TimeInterval = 1.0
-    // The floor a starved read demands of its connection: far above the observed drip
-    // (~1 KB/s) and far below the slowest legitimate sustained delivery (~8 KB/s for a
-    // 64 kbit/s audio track), so a throttled link counts as dead and a merely slow one
-    // does not.
-    private static let fastStallMinDelivery: Int64 = 4 * 1024
     /// Trickle floor at `connStallTimeoutDefault`: fewer bytes than this over one stall period
     /// while a read waits is a connection that is not carrying playback. 2 MiB per 20 s is about
     /// 0.8 Mbit/s, far below any video bitrate and far above the field case's 256 KB per 40-100 s.
@@ -917,9 +901,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     // Distinct axis from unproductiveReconnects: NOT reset by seekReconnect, so parse-driven
     // seeks cannot mask a throttled origin into an infinite reconnect loop (AetherEngine#71).
     private static let rateLimitMaxStreak = 6
-    /// Consecutive ignored-Range refusals before the source is abandoned. One could be a
-    /// confused edge; four is a server that cannot seek. Internal so the rung is unit-tested.
-    static let rangeIgnoredMaxStreak = 3
     /// A LIVE stream refused mid-session is asked for again on a steady, short cadence rather than
     /// up the exponential ladder, and for a bounded while rather than a bounded count. The refusal
     /// this answers is a connection-limited IPTV panel's 509 while another device on the account
@@ -972,138 +953,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private var connRetryAfter: TimeInterval = 0
     // Bumped on every (re)connect; stale delegate callbacks are ignored.
     private var connGeneration = 0
-    /// Monotonic issuer behind `connGeneration`. A standby generation promoted back to current
-    /// restores its own (smaller) number to `connGeneration`; only this counter guarantees the
-    /// next issued generation is still unique.
-    private var generationSeq = 0
-    /// Caller holds winCond. Every point that takes the link over from the previous generation
-    /// issues through here rather than bumping `connGeneration` in place.
-    private func issueGeneration() -> Int {
-        generationSeq &+= 1
-        connGeneration = generationSeq
-        return generationSeq
-    }
-    /// A never-delivered VOD generation that reached its first-byte verdict is parked here rather
-    /// than cancelled: it stays on the link while the replacement races it, and whichever answers
-    /// first wins. The loser is cancelled. At most one parked generation exists per reader, so the
-    /// reader holds at most two origin slots (active + standby). winCond-guarded.
-    private var standbyTransfer: (any PersistentTransfer)?
-    private var standbyGeneration = 0
-    private var standbyOffset: Int64 = 0
-    private var standbyTarget: Int64 = 0
-    private var standbyRangeEnd: Int64?
-    private var standbyStartedAt = DispatchTime.now()
-    /// AE#958: carries the parked generation's overlap check so a standby promotion restores
-    /// both the generation and its probe, instead of appending the 4 KB check overlap into the
-    /// window and shifting every later byte off the real file offset. winCond-guarded.
-    private var standbyRangeProbe: RangeHonestyProbe?
-    /// Bumped when a standby takes the link over. The read loop's fast-stall clock can span a
-    /// promotion (the parked generation restores its own number to `connGeneration`, which may
-    /// equal the generation the clock was armed on), so it re-arms on this as well as on the
-    /// generation itself, and a verdict taken before a promotion must not kill what answered
-    /// during the backoff. winCond-guarded.
-    private var promotionEpoch = 0
-    /// Caller holds winCond; the returned transfer is cancelled + ticket-released by the caller
-    /// AFTER the lock is dropped (cancelTransfer is never invoked under winCond).
-    private func evictStandbyLocked() -> (any PersistentTransfer)? {
-        let evicted = standbyTransfer
-        standbyTransfer = nil
-        standbyTarget = 0
-        standbyRangeProbe = nil
-        return evicted
-    }
-    /// Caller holds winCond. Parks `transfer` (the generation's still-live connection) into the
-    /// standby slot. `toCancel` is the transfer the caller must cancel outside the lock — the
-    /// evicted previous standby, or the newcomer itself when a standby with more flight time is
-    /// already parked: the older one has waited longer and is the closer of the two to answering,
-    /// so on a slow origin the slot keeps the request with the most flight time invested.
-    /// `parked` reports whether this generation actually took the slot.
-    private func parkStandbyLocked(transfer: any PersistentTransfer, generation: Int,
-                                   offset: Int64, target: Int64, rangeEnd: Int64?,
-                                   startedAt: DispatchTime,
-                                   rangeProbe: RangeHonestyProbe?)
-        -> (toCancel: (any PersistentTransfer)?, parked: Bool) {
-        if standbyTransfer != nil {
-            let standbyAge = Double(DispatchTime.now().uptimeNanoseconds
-                                    - standbyStartedAt.uptimeNanoseconds) / 1_000_000_000
-            if standbyAge < connStallTimeout {
-                return (transfer, false)
-            }
-        }
-        let evicted = standbyTransfer
-        standbyTransfer = transfer
-        standbyGeneration = generation
-        standbyOffset = offset
-        standbyTarget = target
-        standbyRangeEnd = rangeEnd
-        standbyStartedAt = startedAt
-        standbyRangeProbe = rangeProbe
-        return (evicted, true)
-    }
-    /// A parked generation's lease: unanswered after `connStallTimeout` it is finally cancelled.
-    private func armStandbyExpiry(generation: Int) {
-        Self.deliveryGapQueue.asyncAfter(deadline: .now() + connStallTimeout) { [weak self] in
-            self?.expireStandby(generation: generation)
-        }
-    }
-    private func expireStandby(generation: Int) {
-        if isClosed { return }
-        winCond.lock()
-        guard generation == standbyGeneration, let transfer = standbyTransfer else {
-            winCond.unlock()
-            return
-        }
-        standbyTransfer = nil
-        standbyTarget = 0
-        standbyRangeProbe = nil
-        winCond.unlock()
-        transfer.cancelTransfer()
-        transfer.releaseOriginTicket()
-        EngineLog.emit(
-            "[AVIOReader] \(label) standby gen=\(generation) never answered within "
-            + "\(Int(connStallTimeout))s; cancelled",
-            category: .demux, level: .verbose)
-    }
-    /// Caller holds winCond; returns the doomed current transfer (to cancel after unlock) when the
-    /// standby was promoted, or the evicted standby when it lost / was dropped. `answeredFor`
-    /// distinguishes the promoted log line. The promoted generation keeps its ORIGINAL number:
-    /// `generationSeq` is already ahead, so no future issue collides.
-    private func resolveStandbyLocked(generation: Int, answered: Bool)
-        -> (doomed: (any PersistentTransfer)?, doomedGeneration: Int, promoted: Bool) {
-        guard generation == standbyGeneration, let parked = standbyTransfer else {
-            return (nil, 0, false)
-        }
-        let parkedTarget = standbyTarget
-        let parkedRangeProbe = standbyRangeProbe
-        standbyTransfer = nil
-        standbyTarget = 0
-        standbyRangeProbe = nil
-        // The standby wins only while the current generation has not won the link itself — no
-        // successful (2xx) response, no first byte. A REFUSED current (429/509/4xx) does not count
-        // as answered: it lost the race, and dropping the standby over it would cancel the one
-        // connection that was actually going to deliver.
-        let currentSilent = !(connStatus == 200 || connStatus == 206) && !connFirstDataSeen
-        guard answered, currentSilent else {
-            return (parked, 0, false)
-        }
-        let doomed = activeTransfer
-        let doomedGeneration = connGeneration
-        activeTransfer = parked
-        connGeneration = generation
-        connRequestedOffset = standbyOffset
-        connTarget = parkedTarget
-        connRangeEnd = standbyRangeEnd
-        connStartedAt = standbyStartedAt
-        rangeProbe = parkedRangeProbe
-        connEnded = false
-        connEndedByBackpressure = false
-        connEndedAtRangeEnd = false
-        connStatus = 0
-        connRetryAfter = 0
-        promotionEpoch += 1
-        winCond.broadcast()
-        return (doomed, doomedGeneration, true)
-    }
     /// #377: what is on the link for this reader. Either shape is ONE request against the
     /// origin holding one slot of its budget; they differ only in who decides when bytes
     /// move, and every other piece of this reader (window, frontier, reconnect ladder,
@@ -1327,9 +1176,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// did, and the checks that need the REQUESTED offset (a 200 that ignored Range, the size
     /// derived from a from-zero response) must not read the window's start instead. winCond-guarded.
     private var connRequestedOffset: Int64 = 0
-    /// Logical window target offset for the live connection (distinct from `connRequestedOffset`
-    /// when `rangeProbe` pulls the network request 4 KB early). winCond-guarded.
-    private var connTarget: Int64 = 0
     /// AE#958: the overlap check riding on the current generation, when its request was moved into
     /// bytes already held (see `RangeHonestyProbe`). winCond-guarded.
     private var rangeProbe: RangeHonestyProbe?
@@ -1396,13 +1242,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private var bytesAtLastReconnect: Int64 = 0
     // Consecutive rate-limited attempts; survives seekReconnect, resets on real read progress (#71).
     private var rateLimitStreak = 0
-    // Consecutive nonzero-offset requests the origin answered with a bare 200 — its verdict
-    // that it cannot serve ranges at all. Counted on the #71 pattern: seekReconnect clears
-    // unproductiveReconnects and ≥minReconnectProgress of from-0 bytes clears it too, and a
-    // Range-ignoring server satisfies BOTH resets forever (seek to 0 streams a productive
-    // 200, every offset past it is refused), so without a dedicated axis open() loops
-    // forever against e.g. a plain `python -m http.server` or a Range-stripping proxy.
-    private var rangeIgnoredStreak = 0
     // AE#792: consecutive 401/403 ends on one credential. Survives seekReconnect like the rate-limit
     // streak, resets on real read progress and whenever the header store's revision moves.
     private var credentialRefusalStreak = 0
@@ -1738,12 +1577,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// #450: when this reader reports a generation that is on the link with nothing delivered.
     private var firstByteWitnessDelay: TimeInterval {
         min(Self.firstByteWitnessMaxSeconds, connStallTimeout * Self.firstByteWitnessFraction)
-    }
-    /// The delivery-gap watchdog's FIRST check on a new generation: a beat after the witness
-    /// speaks, so the report still lands before the watchdog can act on the same silence — the
-    /// "speaks before the threshold acts" invariant holds when both share a serial queue.
-    private var firstByteActionDelay: TimeInterval {
-        firstByteWitnessDelay + 0.1
     }
     /// High-water mark this reader ends the connection at. Mode-dependent (live absorbs a
     /// join burst the VOD value was never sized for — see the backpressure doc block) and
@@ -2224,24 +2057,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let budget = timeout ?? (isLive ? 15 : sourceOpenPolicy.firstByteTimeout)
         let deadline = Date(timeIntervalSinceNow: budget)
         openAwaitedGeneration = connGeneration
-        var lastHedgeIssue = Date.distantPast
-        while window.isEmpty && !isClosed {
-            if connEnded {
-                guard standbyTransfer != nil else { break }
-                // The connection was parked on standby, not answered dead — the read loop is not
-                // running during open(), so the replacement the watchdog broadcast for has to be
-                // issued here, and the wait continues on whichever side answers first. Spaced so a
-                // connection-capped origin refusing the extras is not hammered while the standby
-                // still holds its slot.
-                if Date().timeIntervalSince(lastHedgeIssue) >= 0.5 {
-                    lastHedgeIssue = Date()
-                    let target = connTarget
-                    winCond.unlock()
-                    startPersistentConnection(at: target)
-                    winCond.lock()
-                    continue
-                }
-            }
+        while window.isEmpty && !connEnded && !isClosed {
             if !winCond.wait(until: deadline) { break }
         }
         openAwaitedGeneration = nil
@@ -2580,7 +2396,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         rangeIgnoredAtOpenLength = nil
         if fileSize > 0 { return (true, nil, connStatus, nil) }
         let status = connStatus
-        _ = issueGeneration()
+        connGeneration &+= 1
         let transfer = activeTransfer
         activeTransfer = nil
         window.removeAll()
@@ -2603,7 +2419,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         rangeVerdictPending = false
         guard let contentLength = rangeIgnoredAtOpenLength else { return nil }
         rangeIgnoredAtOpenLength = nil
-        _ = issueGeneration()
+        connGeneration &+= 1
         let transfer = activeTransfer
         activeTransfer = nil
         window.removeAll()
@@ -2784,7 +2600,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         if wasSuspended { sTask?.resume() }
         sTask?.cancel()
         winCond.lock()
-        _ = issueGeneration()
+        connGeneration &+= 1
         // #93/#96 residual: cancel the persistent Range GET here, not only in close(). markClosed is
         // the abort used by the #79 reopen path (dem.markClosed() to unblock a wedged read); leaving
         // its long-lived open-ended connection alive lets it keep draining the origin for the whole
@@ -2795,8 +2611,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let transfer = activeTransfer
         activeTransfer = nil
         connEnded = true
-        // A parked standby dies with the reader like the active connection does.
-        let parked = evictStandbyLocked()
         // #281: a speculative fetch outlives nothing. Same reasoning as the persistent GET above:
         // an abandoned reader's in-flight request fair-shares the origin with the fresh reader's
         // cold read, which is the starvation this whole area keeps paying for.
@@ -2812,8 +2626,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         winCond.unlock()
         transfer?.cancelTransfer()
         transfer?.releaseOriginTicket()   // #377: the fresh reader asks for this slot next
-        parked?.cancelTransfer()
-        parked?.releaseOriginTicket()
         tailTask?.cancel()
         targetedTailTask?.cancel()
     }
@@ -2864,12 +2676,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         sSession?.invalidateAndCancel()
 
         winCond.lock()
-        _ = issueGeneration()
+        connGeneration &+= 1
         connEnded = true
         let transfer = activeTransfer
         activeTransfer = nil
-        let parked = evictStandbyLocked()
-        rangeProbe = nil
         window.removeAll()
         // #281: both spans hold real bytes (up to headSpanMaxBytes + tailPrefetchBytes), so they
         // are released with the window rather than living until the reader is deallocated.
@@ -2894,8 +2704,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // explicitly. Invalidating used to be what released this connection.
         transfer?.cancelTransfer()
         transfer?.releaseOriginTicket()
-        parked?.cancelTransfer()
-        parked?.releaseOriginTicket()
     }
 
     // MARK: - Read (called by FFmpeg on demux thread)
@@ -2905,7 +2713,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     func read(into buf: UnsafeMutablePointer<UInt8>, size: Int32) -> Int32 {
         guard !isClosed else { return -1 }
         if isReadInterrupted { return FFmpegErr.exit }
-        if readDeadlinePassedOrAborted { noteReadDeadlineFired("read entry"); return -1 }
+        if readDeadlinePassedOrAborted { readDeadlineFired = true; return -1 }
         guard let allowed = readByteBudget.allowance(size) else { return -1 }
         // Check usePersistentReader before isStreaming: live feeds without
         // Content-Length must use the reconnect-capable persistent path.
@@ -2930,7 +2738,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // checks readPersistent already does at its loop head.
             if isClosed { return totalRead > 0 ? Int32(totalRead) : -1 }
             if isReadInterrupted { return totalRead > 0 ? Int32(totalRead) : FFmpegErr.exit }
-            if readDeadlinePassedOrAborted { noteReadDeadlineFired("read"); return totalRead > 0 ? Int32(totalRead) : -1 }
+            if readDeadlinePassedOrAborted { readDeadlineFired = true; return totalRead > 0 ? Int32(totalRead) : -1 }
 
             bufferLock.lock()
             let bufEnd = currentOffset + Int64(currentBuffer.count)
@@ -2982,7 +2790,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     // error, not EOF (which would truncate the stream cleanly). issue #27.
                     if isClosed || isReadInterrupted || readDeadlinePassedOrAborted {
                         if isReadInterrupted { return totalRead > 0 ? Int32(totalRead) : FFmpegErr.exit }
-                        if readDeadlinePassedOrAborted { noteReadDeadlineFired("read") }
+                        if readDeadlinePassedOrAborted { readDeadlineFired = true }
                         return totalRead > 0 ? Int32(totalRead) : -1
                     }
                     // Audit DMX-10: nil is a transport failure short of a known size, which is the
@@ -3027,15 +2835,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // #281 retest: fixed once per read, so a loop that wakes repeatedly cannot keep extending
         // its own patience for the speculative fetch.
         var tailWaitDeadline: Date?
-        // Fast-stall accounting, one tuple per starved stretch: which generation it belongs to,
-        // the frontier it started from, and when it started. Re-armed whenever the obligation
-        // changes — a new generation, a rewound frontier, a stretch where the read was waiting
-        // on a path that is not this connection — and slid forward whenever the generation
-        // delivers at least `fastStallMinDelivery` within one window.
-        var fastStallGeneration = -1
-        var fastStallEpoch = -1
-        var fastStallFrontier: Int64 = 0
-        var fastStallSince: Date?
         var fragmentWaitDeadline: Date?
         func msSince(_ t: DispatchTime) -> Double {
             Double(DispatchTime.now().uptimeNanoseconds - t.uptimeNanoseconds) / 1_000_000
@@ -3088,7 +2887,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             diag.recordIteration()
             if isClosed { return totalRead > 0 ? Int32(totalRead) : -1 }
             if isReadInterrupted { return totalRead > 0 ? Int32(totalRead) : FFmpegErr.exit }
-            if readDeadlinePassedOrAborted { noteReadDeadlineFired("read"); return totalRead > 0 ? Int32(totalRead) : -1 }
+            if readDeadlinePassedOrAborted { readDeadlineFired = true; return totalRead > 0 ? Int32(totalRead) : -1 }
 
             // #93/#96 residual: time the loop-head lock acquisition. A delegate thread holding winCond
             // across its window copy blocks the read HERE with nothing to show for it, so this turns
@@ -3250,9 +3049,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     _ = winCond.wait(until: min(deadline, readDeadline))
                     winCond.unlock()
                     diag.recordTailWait(ms: msSince(waitStart))
-                    // The wait belonged to the speculative fetch, not to the streaming
-                    // connection: it owes the starved clock nothing for this stretch.
-                    fastStallSince = nil
                     continue
                 }
             }
@@ -3363,9 +3159,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                         timedReconnect(seek: true, at: curPosition)
                         continue
                     }
-                    // The fetch below parks this read on the detour arm while the streaming
-                    // connection idles; its silence during that stretch is not a stall.
-                    fastStallSince = nil
                     let detourStart = DispatchTime.now()
                     switch serveFromDetour(into: buf.advanced(by: totalRead),
                                            maxLen: requestSize - totalRead,
@@ -3421,7 +3214,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                         diag.recordDetourFetchAttempt(ms: msSince(detourStart))
                         if isClosed { return totalRead > 0 ? Int32(totalRead) : -1 }
                         if isReadInterrupted { return totalRead > 0 ? Int32(totalRead) : FFmpegErr.exit }
-                        if readDeadlinePassedOrAborted { noteReadDeadlineFired("read"); return totalRead > 0 ? Int32(totalRead) : -1 }
+                        if readDeadlinePassedOrAborted { readDeadlineFired = true; return totalRead > 0 ? Int32(totalRead) : -1 }
                         // Hard transport failure: degrade to the OLD single-reconnect behavior.
                         timedReconnect(seek: true, at: curPosition)
                         continue
@@ -3520,12 +3313,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             let endedByRangeEnd = connEndedAtRangeEnd
             let status = connStatus
             let retryAfter = connRetryAfter
-            let rangeRefused = rangeIgnoredExceeded()
-            // The ended-ladder verdict below is re-checked after its backoff: a standby
-            // promoted meanwhile owns the link again.
-            let endedGenAtVerdict = connGeneration
-            let endedEpochAtVerdict = promotionEpoch
-            let endedFirstDataAtVerdict = connFirstDataSeen
             let forwardLimit = Self.effectiveForwardLimit(
                 bytesPerSecond: throughput.ewmaBytesPerSecond,
                 ttfbSeconds: lastConnectTTFBSeconds,
@@ -3606,11 +3393,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             }
 
             if !ended {
-                // Wait for the live connection to fill forward. The wait polls at
-                // fastStallTimeout granularity rather than blocking for connStallTimeout:
-                // a starved read must judge its generation on the fast clock, and a
-                // completely silent connection produces no delivery broadcast that would
-                // wake this wait any earlier.
+                // Wait for the live connection to fill forward. A false return
+                // means connStallTimeout elapsed with no data (socket stall).
                 let waitStart = DispatchTime.now()
                 if forwardWaitSince == nil {
                     forwardWaitSince = waitStart
@@ -3621,111 +3405,14 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 }
                 enteredForwardWait = true
                 forwardWaitActive = true
-                let waitUntil = min(Date(timeIntervalSinceNow: min(Self.fastStallTimeout, connStallTimeout)),
-                                    readDeadline)
-                let signaled = winCond.wait(until: waitUntil)
-                // Still under the lock: refresh the starvation clock against the live
-                // generation. A connection not on the link owes the read nothing (the
-                // ended/refill paths own that recovery); one that delivered the floor
-                // slides the window; one that did neither is judged below.
-                let frontierNow = winStart + Int64(window.count)
-                // The stall verdict below is this GENERATION's business: `lastDeliveryAt` is
-                // rebased at every connection start, so a recovery attempt gets its own
-                // connStallTimeout window. The reader-level secondsSinceNetworkDelivery() would
-                // carry a previous blackout's silence into each new generation and retire it at
-                // the first ~1 s poll — inside its own TTFB.
-                let deliveryGapNow = Double(DispatchTime.now().uptimeNanoseconds
-                                            - lastDeliveryAt.uptimeNanoseconds) / 1_000_000_000
-                // `ended` was sampled before the wait; a generation can end while the wait
-                // sleeps. Route that through the ended ladder next iteration rather than
-                // letting a stall verdict act on a connection that is already over.
-                let endedNow = connEnded
-                // A verdict taken below belongs to THIS generation. A standby promotion during
-                // the backoff swaps the link back to a generation that has already answered,
-                // so each reconnect site re-checks these before acting.
-                let genAtVerdict = connGeneration
-                let epochAtVerdict = promotionEpoch
-                let firstDataAtVerdict = connFirstDataSeen
-                var fastStallFired = false
-                var starveElapsed: TimeInterval = 0
-                var starveDelivered: Int64 = 0
-                if !isLive && !endedNow {
-                    // A promotion restores the parked generation's own number, which can equal
-                    // the one the clock was armed on; the epoch keeps the timer from spanning it.
-                    if activeTransfer == nil || connGeneration != fastStallGeneration
-                        || promotionEpoch != fastStallEpoch
-                        || frontierNow < fastStallFrontier {
-                        fastStallGeneration = connGeneration
-                        fastStallEpoch = promotionEpoch
-                        fastStallFrontier = frontierNow
-                        fastStallSince = Date()
-                    } else if frontierNow - fastStallFrontier >= Self.fastStallMinDelivery {
-                        fastStallFrontier = frontierNow
-                        fastStallSince = Date()
-                    } else if let since = fastStallSince {
-                        starveElapsed = Date().timeIntervalSince(since)
-                        starveDelivered = frontierNow - fastStallFrontier
-                        // A generation that never delivered a first byte gets the longer
-                        // witness delay: on a high-RTT link the answer is legitimately
-                        // late, and rebuilding at 1 s would burn the never-productive
-                        // budget on a healthy source.
-                        let threshold = connFirstDataSeen
-                            ? Self.fastStallTimeout : firstByteWitnessDelay
-                        fastStallFired = starveElapsed >= threshold
-                    }
-                }
+                let signaled = winCond.wait(until: min(Date(timeIntervalSinceNow: connStallTimeout), readDeadline))
                 winCond.unlock()
                 diag.recordStallWait(ms: msSince(waitStart), signaled: signaled)
                 if isReadInterrupted { return totalRead > 0 ? Int32(totalRead) : FFmpegErr.exit }
                 // Check deadline before stall handling to avoid misrouting a
                 // deadline wake as a socket stall (which would reconnect).
                 if isPastReadDeadline { continue }
-                if endedNow { continue }
-                if fastStallFired {
-                    fastStallSince = nil
-                    // The rebuild pays the same unproductive budget as the conn-stall
-                    // ladder: a permanently wedged origin must give up, not rebuild once
-                    // a second forever. A generation that delivered before it dried up
-                    // holds streak=0 here, so the field case reconnects with no backoff.
-                    if recordReconnectAndShouldGiveUp() {
-                        EngineLog.emit("[AVIOReader] \(label) fast-stall gave up at offset \(frontierNow) (\(unproductiveReconnects) unproductive)", category: .demux)
-                        emitNetworkPhase(.exhausted)
-                        return totalRead > 0 ? Int32(totalRead) : -1
-                    }
-                    EngineLog.emit(
-                        "[AVIOReader] \(label) starved \(String(format: "%.1f", starveElapsed))s with \(starveDelivered)B delivered at offset \(frontierNow); rebuilding connection (fast-stall)",
-                        category: .demux)
-                    lastUnplannedReconnectAt = Date()
-                    emitNetworkPhase(.reconnecting)
-                    let backoffStart = DispatchTime.now()
-                    backoffBeforeReconnect(streak: unproductiveReconnects, retryAfter: 0)
-                    diag.recordBackoff(ms: msSince(backoffStart))
-                    // A standby promoted during the backoff — or the judged connection having
-                    // delivered — makes the verdict stale: the link is live again.
-                    winCond.lock()
-                    let recovered = !connEnded && activeTransfer != nil
-                        && (connGeneration != genAtVerdict
-                            || promotionEpoch != epochAtVerdict
-                            || (connFirstDataSeen && !firstDataAtVerdict))
-                    let recoveredGen = connGeneration
-                    winCond.unlock()
-                    if recovered {
-                        EngineLog.emit(
-                            "[AVIOReader] \(label) recovered during backoff (gen=\(recoveredGen)); skipping reconnect",
-                            category: .demux)
-                        // Re-arm the clock against whatever now owns the link — a generation
-                        // that delivered once can still starve underneath it.
-                        fastStallSince = Date()
-                        fastStallFrontier = frontierNow
-                    } else {
-                        timedReconnect(seek: false, at: frontierNow)
-                    }
-                    continue
-                }
-                // A false return now means the ~1 s poll elapsed with no wake, not the
-                // stall timeout. The ladder keeps its shipped meaning by gating on the
-                // measured delivery gap itself.
-                if !signaled && deliveryGapNow >= connStallTimeout {
+                if !signaled {
                     if recordReconnectAndShouldGiveUp() {
                         EngineLog.emit("[AVIOReader] \(label) stall gave up at offset \(frontier) (\(unproductiveReconnects) unproductive)\(isLive ? " [live source lost]" : "")", category: .demux)
                         emitNetworkPhase(.exhausted)   // ladder spent; the reopen owns recovery, the source is still down (#410)
@@ -3741,23 +3428,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     backoffBeforeReconnect(streak: unproductiveReconnects, retryAfter: 0)
                     diag.recordBackoff(ms: msSince(backoffStart))
                     if isReadInterrupted { return totalRead > 0 ? Int32(totalRead) : FFmpegErr.exit }
-                    // The judged connection may have delivered its first byte during the backoff,
-                    // or a standby may have been promoted over it; a live, delivering generation
-                    // is not the one the verdict was about.
-                    winCond.lock()
-                    let rescued = !connEnded && activeTransfer != nil
-                        && (connGeneration != genAtVerdict
-                            || promotionEpoch != epochAtVerdict
-                            || (connFirstDataSeen && !firstDataAtVerdict))
-                    let rescuedGen = connGeneration
-                    winCond.unlock()
-                    if rescued {
-                        EngineLog.emit(
-                            "[AVIOReader] \(label) recovered during backoff (gen=\(rescuedGen)); skipping reconnect",
-                            category: .demux)
-                    } else {
-                        timedReconnect(seek: false, at: frontier)
-                    }
+                    timedReconnect(seek: false, at: frontier)
                 }
                 continue
             }
@@ -3789,7 +3460,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // A 429/503/509 is rate limiting, not a dead source: drive give-up + backoff off the
             // rate-limit streak, which (unlike unproductiveReconnects) survives the seekReconnect
             // that parse seeks fire, so a throttled origin fails cleanly instead of looping (#71).
-            let refusal = chargeRefusal(status: status, rangeRefused: rangeRefused)
+            let refusal = chargeRefusal(status: status)
             let isRateLimited = refusal.isRateLimited
             let isCredentialRefusal = refusal.isCredentialRefusal
             if refusal.giveUp {
@@ -3816,20 +3487,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                                    isRateLimited: isRateLimited)
             diag.recordBackoff(ms: msSince(backoffStart))
             if isReadInterrupted { return totalRead > 0 ? Int32(totalRead) : FFmpegErr.exit }
-            winCond.lock()
-            let recovered = !connEnded && activeTransfer != nil
-                && (connGeneration != endedGenAtVerdict
-                    || promotionEpoch != endedEpochAtVerdict
-                    || (connFirstDataSeen && !endedFirstDataAtVerdict))
-            let recoveredGen = connGeneration
-            winCond.unlock()
-            if recovered {
-                EngineLog.emit(
-                    "[AVIOReader] \(label) recovered during backoff (gen=\(recoveredGen)); skipping reconnect",
-                    category: .demux)
-            } else {
-                timedReconnect(seek: false, at: frontier)
-            }
+            timedReconnect(seek: false, at: frontier)
         }
 
         return Int32(totalRead)
@@ -3981,21 +3639,15 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
     /// Classifies the status, charges the matching streak and says whether the ladder is spent.
     /// Demux-thread-only, like the recorders it calls.
-    /// `rangeRefused`: the ignored-Range verdict is enforced on its own axis. A Range-ignoring origin
-    /// keeps resetting unproductiveReconnects (probe seeks via seekReconnect, plus the bytes a bare
-    /// 200 to offset 0 streams back), so the ordinary ladder never reaches its cap and open() would
-    /// hang forever.
-    private func chargeRefusal(status: Int, rangeRefused: Bool = false) -> RefusalCharge {
+    private func chargeRefusal(status: Int) -> RefusalCharge {
         let isRateLimited = Self.isRateLimitStatus(status)
         let isCredentialRefusal = Self.isCredentialRefusalStatus(status)
         let giveUp = isRateLimited ? recordRateLimitAndShouldGiveUp()
-            : rangeRefused ? true
             : isCredentialRefusal ? recordCredentialRefusalAndShouldGiveUp()
             : recordReconnectAndShouldGiveUp(status: status)
         let streak = isRateLimited ? rateLimitStreak
             : isCredentialRefusal ? credentialRefusalStreak : unproductiveReconnects
         let description = isRateLimited ? "\(rateLimitStreak) consecutive rate-limited"
-            : rangeRefused ? "server ignored Range"
             : isCredentialRefusal ? "\(credentialRefusalStreak) consecutive credential refusals"
             : "\(unproductiveReconnects) unproductive"
         return RefusalCharge(isRateLimited: isRateLimited, isCredentialRefusal: isCredentialRefusal,
@@ -4083,25 +3735,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             return elapsed > budget
         }
         return rateLimitStreak > Self.rateLimitMaxStreak
-    }
-
-    /// One more bare-200-to-nonzero-offset refusal, on its own axis: the streak must survive
-    /// the `seekReconnect` that parse seeks fire (the #71 shape), so it cannot piggy-back on
-    /// `recordReconnectAndShouldGiveUp`. Internal so the cap is unit-tested without a live
-    /// origin.
-    func noteRangeIgnored() {
-        rangeIgnoredStreak += 1
-    }
-
-    /// A genuine 206 at a nonzero offset proves the origin does range; the verdict is revoked.
-    func noteRangeHonored() {
-        rangeIgnoredStreak = 0
-    }
-
-    /// Whether the ignored-Range verdict has stood past `rangeIgnoredMaxStreak` refusals.
-    /// Internal so the bounded give-up is unit-tested without a live origin.
-    func rangeIgnoredExceeded() -> Bool {
-        rangeIgnoredStreak > Self.rangeIgnoredMaxStreak
     }
 
     /// AE#792: charges one 401/403 end; true once `credentialRefusalMaxStreak` attempts on one
@@ -4365,10 +3998,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         }
         var request = URLRequest(engineURL: url)
         request.setValue("bytes=-\(tailPrefetchBytes)", forHTTPHeaderField: "Range")
-        // A speculative parallel request, not an interactive fetch: it only leaves when a slot
-        // is free (tryAcquire below), so it can afford to wait out a slow TTFB that the tight
-        // detour budget would abandon, the serial detour read keeps the short budget.
-        request.timeoutInterval = max(tailPrefetchBudget, connStallTimeout)
+        request.timeoutInterval = tailPrefetchBudget
         applyExtraHeaders(&request)
 
         // A delegate rather than a completion handler, and the distinction is load-bearing: a
@@ -5041,17 +4671,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         spillWindowToDetour: Bool = false
     ) {
         winCond.lock()
-        // Capture the outgoing generation before replacing it so a never-delivered connection
-        // can race the new one on standby.
-        let oldGeneration = connGeneration
-        let oldFirstDataSeen = connFirstDataSeen
-        let oldConnEnded = connEnded
-        let oldOffset = connRequestedOffset
-        let oldTarget = connTarget
-        let oldRangeEnd = connRangeEnd
-        let oldStartedAt = connStartedAt
-        let oldRangeProbe = (rangeProbe?.generation == oldGeneration) ? rangeProbe : nil
-        let generation = issueGeneration()
+        connGeneration &+= 1
+        let generation = connGeneration
         connHeaderRevision = requestHeaderStore?.revision ?? 0
         // AE#958: ask a few KB early when those KB are already held, so the answer can be checked
         // against them before any of it is kept. Live is exempt: its offsets are bookkeeping.
@@ -5120,7 +4741,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             winStart = target
         }
         connRequestedOffset = offset
-        connTarget = target
         let askAsJoin = isLive && liveOffsetsUnsatisfiable
         connEnded = false
         connEndedByBackpressure = false
@@ -5153,27 +4773,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // faulted lineage.
         let oldTransfer = activeTransfer
         activeTransfer = nil
-        // F1: a never-delivered VOD connection being replaced in place (the same offset the read
-        // loop re-asks for) is parked on standby rather than cancelled — it may still answer
-        // first, and whichever does wins the link back. A reposition abandons the parked range:
-        // its bytes would append at the wrong place, so a standby whose offset no longer matches
-        // is evicted here.
-        var parkedOld = false
-        var toCancel: (any PersistentTransfer)? = nil
-        var cancelOldTransfer = true
-        if let oldTransfer, !isLive, !heldConnectionEnabled, !oldFirstDataSeen, !oldConnEnded,
-           offset == oldOffset, target == oldTarget, !originRequiresSerialRequests {
-            let parked = parkStandbyLocked(transfer: oldTransfer, generation: oldGeneration,
-                                           offset: oldOffset, target: oldTarget, rangeEnd: oldRangeEnd,
-                                           startedAt: oldStartedAt, rangeProbe: oldRangeProbe)
-            toCancel = parked.toCancel
-            parkedOld = parked.parked
-            // Parked or not, the slot owns the outgoing transfer's fate: a refused park returns
-            // the transfer itself as `toCancel`, so it is never cancelled twice.
-            cancelOldTransfer = false
-        } else if standbyTransfer != nil, (offset != standbyOffset || target != standbyTarget) {
-            toCancel = evictStandbyLocked()
-        }
         winCond.broadcast()
         winCond.unlock()
 
@@ -5189,23 +4788,12 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             detourCache.insertSpilled(index, block)
         }
 
-        if parkedOld {
-            armStandbyExpiry(generation: oldGeneration)
-            EngineLog.emit(
-                "[AVIOReader] \(label) gen=\(oldGeneration) never delivered; parked on standby, "
-                + "replaced by gen=\(generation)",
-                category: .demux, level: .verbose)
-        }
-        if cancelOldTransfer {
-            oldTransfer?.cancelTransfer()
-            // #377: hand the old range's origin slot back HERE rather than waiting for its
-            // `didCompleteWithError`, which arrives asynchronously. On a single-slot origin the pump
-            // would otherwise queue behind its own previous range at every 32 MB boundary and spend
-            // its whole acquire budget waiting for itself.
-            oldTransfer?.releaseOriginTicket()
-        }
-        toCancel?.cancelTransfer()
-        toCancel?.releaseOriginTicket()
+        oldTransfer?.cancelTransfer()
+        // #377: hand the old range's origin slot back HERE rather than waiting for its
+        // `didCompleteWithError`, which arrives asynchronously. On a single-slot origin the pump
+        // would otherwise queue behind its own previous range at every 32 MB boundary and spend
+        // its whole acquire budget waiting for itself.
+        oldTransfer?.releaseOriginTicket()
 
         if isClosed || isReadInterrupted { return }
 
@@ -5281,12 +4869,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
         transfer.startTransfer()
         // #309: from here the generation is watched on wall-clock time, not on consumer cadence.
-        // The first check rides just behind the first-byte witness: a generation that still has
-        // no first byte at that point is judged on the witness delay itself — the same bar the
-        // read loop's fast-stall ladder applies to a starved read on a never-delivered
-        // connection — instead of sitting out the full stall threshold. A hung TLS handshake
-        // otherwise costs the whole open (a ~12 s stall was the field case) before anyone acts.
-        armDeliveryGapWatchdog(generation: generation, after: firstByteActionDelay)
+        armDeliveryGapWatchdog(generation: generation, after: connStallTimeout)
         armFirstByteWitness(generation: generation, originURL: requestURLForBudget)
         // #240: not DEBUG-only any more, and it names its reader. This is the line a field report
         // needs to answer "who is on the link": with bounded ranges every 32 MiB refill starts a
@@ -5389,12 +4972,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         }
         let gap = Double(DispatchTime.now().uptimeNanoseconds - lastDeliveryAt.uptimeNanoseconds)
             / 1_000_000_000
-        // A generation that has never delivered is judged on the witness delay, not the full
-        // stall threshold — the same bar the read loop's fast-stall ladder applies to a starved
-        // read (a hung handshake or a headers-no-body response otherwise rides the link for the
-        // whole stall window while the consumer waits). Live sources keep the long threshold:
-        // a join can legitimately hold the request while the encoder's edge arrives.
-        let effectiveStall = (!isLive && !connFirstDataSeen) ? firstByteWitnessDelay : connStallTimeout
         // A held connection sitting on a full window has no read outstanding: the pump asked for a
         // budget, was told there was no room, and is waiting. Nothing is late, so there is no gap to
         // judge. The pushed path cannot reach this state -- it ends at the high water instead -- which
@@ -5417,7 +4994,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             armDeliveryGapWatchdog(generation: generation, after: connStallTimeout)
             return
         }
-        if gap < effectiveStall {
+        if gap < connStallTimeout {
             // Live is never judged: a raw live source arrives at its own bitrate, so the read waits
             // on forward data by design, and a radio or SD channel sits below the floor for good.
             if !isLive, let trickle = trickleVerdictLocked() {
@@ -5426,7 +5003,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             }
             winCond.unlock()
             // Data landed since this closure was scheduled; wait out what is left of the window.
-            armDeliveryGapWatchdog(generation: generation, after: max(0.02, effectiveStall - gap))
+            armDeliveryGapWatchdog(generation: generation, after: max(0.02, connStallTimeout - gap))
             return
         }
         connEnded = true
@@ -5436,46 +5013,17 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let frontier = winStart + Int64(window.count)
         let ahead = window.count - max(0, Int(position - winStart))
         let sawData = connFirstDataSeen
-        // F1: a VOD generation that never delivered is parked on standby, not cancelled — a slow
-        // origin (TTFB past the witness delay) is indistinguishable from a dead one until it
-        // answers, and cancelling makes a >5.2 s first byte unplayable forever (the reconnect it
-        // replaced raced the same delay). The parked connection still owns its ticket: it is
-        // still on the link, so the slot stays spent until it answers or its lease expires.
-        let parkable = !isLive && !sawData && !heldConnectionEnabled
-            && !originRequiresSerialRequests
-        let parkedProbe = (rangeProbe?.generation == generation) ? rangeProbe : nil
-        if rangeProbe?.generation == generation {
-            rangeProbe = nil
-        }
-        let parked = parkable
-            ? parkStandbyLocked(transfer: transfer, generation: generation,
-                                offset: connRequestedOffset, target: connTarget,
-                                rangeEnd: connRangeEnd,
-                                startedAt: connStartedAt,
-                                rangeProbe: parkedProbe)
-            : (toCancel: nil, parked: false)
         winCond.broadcast()
         winCond.unlock()
-        if parked.parked {
-            armStandbyExpiry(generation: generation)
-            parked.toCancel?.cancelTransfer()
-            parked.toCancel?.releaseOriginTicket()
-            EngineLog.emit(
-                "[AVIOReader] \(label) gen=\(generation) no first byte for "
-                + "\(String(format: "%.1f", gap))s at offset \(frontier); "
-                + "keeping it on standby, replacing",
-                category: .demux)
-        } else {
-            transfer.cancelTransfer()
-            transfer.releaseOriginTicket()   // #377: a stalled connection must not hold the slot
-            // The witness the field case had no line for: `bytesFetched` sat frozen for minutes and
-            // nothing said so. Release-visible, and rare by construction (one per faulted generation).
-            EngineLog.emit(
-                "[AVIOReader] \(label) gen=\(generation) no delivery for \(String(format: "%.1f", gap))s"
-                + " at offset \(frontier) (\(ahead / 1024)KB read-ahead held,"
-                + " \(sawData ? "had delivered" : "never delivered") data); ending it",
-                category: .demux)
-        }
+        transfer.cancelTransfer()
+        transfer.releaseOriginTicket()   // #377: a stalled connection must not hold the slot
+        // The witness the field case had no line for: `bytesFetched` sat frozen for minutes and
+        // nothing said so. Release-visible, and rare by construction (one per faulted generation).
+        EngineLog.emit(
+            "[AVIOReader] \(label) gen=\(generation) no delivery for \(String(format: "%.1f", gap))s"
+            + " at offset \(frontier) (\(ahead / 1024)KB read-ahead held,"
+            + " \(sawData ? "had delivered" : "never delivered") data); ending it",
+            category: .demux)
     }
 
     /// What `checkDeliveryGap` logs when it ends a trickling generation.
@@ -5546,32 +5094,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// releases source dispatch_data per delivery (same leak control as the chunk path).
     fileprivate func appendPersistentData(_ delivered: Data, generation: Int) {
         winCond.lock()
-        var standbyToCancel: (any PersistentTransfer)? = nil
-        if generation == standbyGeneration, standbyTransfer != nil {
-            // F1: the parked generation delivered while the replacement is still silent —
-            // promote it so its bytes append through the normal current-generation path. A
-            // current generation that already answered won the race; the parked one loses
-            // and its late bytes are dropped with it.
-            let resolved = resolveStandbyLocked(generation: generation, answered: true)
-            standbyToCancel = resolved.doomed
-            if !resolved.promoted {
-                staleGenDroppedBytes += Int64(delivered.count)
-                winCond.unlock()
-                standbyToCancel?.cancelTransfer()
-                standbyToCancel?.releaseOriginTicket()
-                return
-            }
-        } else if generation == connGeneration, standbyTransfer != nil {
-            // First byte on the current generation ends the race: the standby leaves the link.
-            standbyToCancel = evictStandbyLocked()
-        }
         guard generation == connGeneration, !isFullyClosed else {
             // #93: a slow read's summary line reports how much data the stale-generation
             // guard discarded while the read waited.
             staleGenDroppedBytes += Int64(delivered.count)
             winCond.unlock()
-            standbyToCancel?.cancelTransfer()
-            standbyToCancel?.releaseOriginTicket()
             return
         }
         // AE#925: a live text suspect is held back until its body is complete, and decided whole.
@@ -5727,10 +5254,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             winCond.broadcast()
         }
         winCond.unlock()
-        if let standbyToCancel {
-            standbyToCancel.cancelTransfer()
-            standbyToCancel.releaseOriginTicket()
-        }
         if let (headBytes, total) = seekHeadCandidate, !isClosed,
            SourcePrewarmPlan.isMatroska(headBytes),
            let earliest = SourcePrewarmPlan.firstTrailingObject(head: headBytes, headEnd: Int64(headBytes.count)) {
@@ -5798,33 +5321,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                               respondedBy: respondedBy)
         }
         var headerMs: Double? = nil
-        var toCancelOutside: (any PersistentTransfer)? = nil
-        var promotion: (answeredAfter: TimeInterval, cancelledGen: Int)? = nil
         var sentRevision: UInt64? = nil
         winCond.lock()
-        if generation == standbyGeneration, standbyTransfer != nil {
-            // F1: the parked generation answered while the replacement is still silent — it wins
-            // the link back and the doomed current is cancelled below. A non-2xx answer loses
-            // silently: the standby was never judged productive, so there is nothing to charge.
-            let resolved = resolveStandbyLocked(generation: generation,
-                                                answered: status == 200 || status == 206)
-            toCancelOutside = resolved.doomed
-            if resolved.promoted {
-                promotion = (Double(DispatchTime.now().uptimeNanoseconds
-                                    - connStartedAt.uptimeNanoseconds) / 1_000_000_000,
-                             resolved.doomedGeneration)
-            } else {
-                winCond.unlock()
-                toCancelOutside?.cancelTransfer()
-                toCancelOutside?.releaseOriginTicket()
-                return false
-            }
-        } else if generation == connGeneration, standbyTransfer != nil,
-                  status == 200 || status == 206 {
-            // A SUCCESSFUL response on the current generation ends the race; a refusal (429/509)
-            // does not — the parked standby may still be the one that delivers.
-            toCancelOutside = evictStandbyLocked()
-        }
         if generation == connGeneration {
             connStatus = status
             connRetryAfter = retryAfter
@@ -5869,16 +5367,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             liveOffsetsUnsatisfiable = true
             latchedJoinShape = true
         }
-        // The bare-200-to-nonzero-offset rejection below is a capability verdict: keep it on
-        // its own axis (see rangeIgnoredStreak), where probe seeks and from-0 bodies cannot
-        // wash it out. A genuine 206 at a nonzero offset revokes the verdict.
-        if generation == connGeneration, !isLive, requestedOffset > 0 {
-            if status == 200 {
-                noteRangeIgnored()
-            } else if status == 206 {
-                noteRangeHonored()
-            }
-        }
         // Issue #70: the first from-0 data connection doubles as the size probe, so the
         // playback open skips probeFileSize() entirely. Derive the total from this
         // response (206 Content-Range, or Content-Length on a from-0 2xx). Write-once
@@ -5900,12 +5388,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             tailSpan = nil
             fileSize = 0
             adoptedWarmSize = nil
-            if rangeProbe?.generation == generation {
-                rangeProbe = nil
-                if window.isEmpty {
-                    winStart = requestedOffset
-                }
-            }
         }
         if generation == connGeneration, isOK, openContentType == nil {
             openContentType = http.value(forHTTPHeaderField: "Content-Type")
@@ -5921,18 +5403,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             #endif
         }
         winCond.unlock()
-        if let promotion {
-            EngineLog.emit(
-                "[AVIOReader] \(label) standby gen=\(generation) answered after "
-                + "\(String(format: "%.1f", promotion.answeredAfter))s; promoted, "
-                + "cancelling gen=\(promotion.cancelledGen)",
-                category: .demux)
-            // The promoted generation has no live watchdog (its gap closure already ran and
-            // parked it); re-arm so a headers-no-body answer is still judged on the witness clock.
-            armDeliveryGapWatchdog(generation: generation, after: connStallTimeout)
-        }
-        toCancelOutside?.cancelTransfer()
-        toCancelOutside?.releaseOriginTicket()
         if let headerMs, headerMs > 2000 {
             EngineLog.emit(
                 "[AVIOReader] gen=\(generation) response headers after \(Int(headerMs))ms status=\(status)",
@@ -6043,15 +5513,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         }
         winCond.lock()
         let isCurrentGen = (generation == connGeneration)
-        // A parked standby that ends on its own (transport error, or the bounded range actually
-        // completing) leaves the slot silently: it was never judged, so there is nothing to
-        // charge, and its ticket was already returned by the delegate's completion.
-        let wasStandby = !isCurrentGen && generation == standbyGeneration && standbyTransfer != nil
-        if wasStandby {
-            standbyTransfer = nil
-            standbyTarget = 0
-            standbyRangeProbe = nil
-        }
         if isCurrentGen {
             connURLFailureCode = SourceNetworkDiagnostics.urlErrorCode(error)
             recordTransportFailure(error)
@@ -6072,7 +5533,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let windowAhead = isCurrentGen ? (window.count - max(0, Int(position - winStart))) : 0
         winCond.broadcast()
         winCond.unlock()
-        if let error, !wasStandby, !(deliberateEnd && (error as? URLError)?.code == .cancelled) {
+        if let error, !(deliberateEnd && (error as? URLError)?.code == .cancelled) {
             EngineLog.emit("[AVIOReader] \(label) conn gen=\(generation) ended with error: \(error.localizedDescription)", category: .demux)
             noteTransportSecurityFailure(error)
         }
@@ -6452,15 +5913,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 for: request.url ?? url, label: "\(label) size probe",
                 timeout: Self.shortFetchSlotWaitSeconds)
         } catch {
-            emitExtractDiag("size probe \(range) could not take an origin slot: \(Self.extractErrorTag(error))")
             return nil
         }
         let lease = OriginRequestBudget.Lease(ticket)
         defer { lease.release() }
-        if let ticket, !ticket.granted {
-            emitExtractDiag(
-                "size probe \(range) origin slot wait timed out after \(Int(ticket.waitedMs))ms; proceeding uncounted")
-        }
 
         let delegate = ProbeDelegate(extraHeaders: headers(for: request.url), diagnosticContext: diagnosticContext)
         let task = (probeRequestSession ?? sharedSessions.probe.session).dataTask(with: request)
@@ -6481,31 +5937,18 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // reopen mid-scrub on a stalled source can't park ~25s, and a teardown during
         // open returns at once (issue #27). Playback keeps its 25s ceiling.
         let probeBudget = min(25, chunkRequestTimeout)
-        let outcome = Self.awaitSignal(semaphore, budget: probeBudget, pollInterval: 0.1,
-                                       shouldAbort: { [weak self] in
-                                           self?.isClosed == true
-                                       })
-        if outcome != .signaled {
+        if Self.awaitSignal(semaphore, budget: probeBudget, pollInterval: 0.1,
+                            shouldAbort: { [weak self] in
+                                self?.isClosed == true
+                            }) != .signaled {
             task.cancel()
             finishCancelledProbeRequest(semaphore)
             EngineLog.emit("[AVIOReader] Range probe (\(range)) timed out", category: .demux, level: .verbose)
-            let why = outcome == .timedOut ? "timed out" : "aborted: reader closed"
-            emitExtractDiag("size probe \(range) \(why) after \(Int(probeBudget))s budget")
             return nil
         }
 
         if delegate.totalSize == nil {
             EngineLog.emit("[AVIOReader] Range probe (\(range)) didn't yield a size", category: .demux, level: .verbose)
-            // We hang up at didReceive-response on purpose, so a completion error of `cancelled`
-            // is our own doing and carries no diagnostic weight; only a real transport failure is
-            // reported.
-            let transportError = delegate.error.flatMap {
-                ($0 as? URLError)?.code == .cancelled ? nil : $0
-            }
-            emitExtractDiag(
-                "size probe \(range) yielded no size"
-                + (delegate.statusCode != 0 ? " (HTTP \(delegate.statusCode))" : "")
-                + (transportError.map { " (\(Self.extractErrorTag($0)))" } ?? ""))
         }
         return delegate.totalSize
     }
@@ -6525,7 +5968,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                   (200...299).contains(http.statusCode) else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
                 EngineLog.emit("[AVIOReader] HEAD failed (HTTP \(status))", category: .demux, level: .verbose)
-                emitExtractDiag("HEAD size probe refused: HTTP \(status)")
                 return -1
             }
             let length = http.expectedContentLength
@@ -6535,86 +5977,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             return length
         } catch {
             EngineLog.emit("[AVIOReader] HEAD probe failed: \(error.localizedDescription)", category: .demux, level: .verbose)
-            emitExtractDiag("HEAD size probe failed: \(Self.extractErrorTag(error))")
             return -1
         }
-    }
-
-    // MARK: - Still-extraction diagnostics
-
-    /// The still extractor's reader (`label == "extract"`) used to report its fetch failures only on
-    /// `.verbose`, which `EngineLog.handler` never receives, or not at all (closed/deadline bails) —
-    /// so a scrub that produced no still ended in ffmpeg's bare "Read error" with no attributable
-    /// cause in the host's playback log. Emits at `.info` for that one reader; every other label
-    /// keeps the existing channels. Lines carry offsets, statuses, elapsed times and an NSError
-    /// `domain(code)` tag — never a URL, a header value, or `localizedDescription`, all of which can
-    /// carry a signed-URL credential.
-    private func emitExtractDiag(_ detail: String) {
-        guard label == "extract" else { return }
-        EngineLog.emit("[AVIOReader:extract] \(detail)", category: .demux)
-    }
-
-    /// Compact, leak-free error tag for `emitExtractDiag`: `domain(code)` plus a short name for the
-    /// NSURLError codes the field actually shows. `localizedDescription` stays out on purpose —
-    /// URLSession embeds the failed URL in it, signed query and all.
-    static func extractErrorTag(_ error: Error) -> String {
-        let ns = error as NSError
-        if ns.domain == NSURLErrorDomain, let name = Self.urlErrorNames[ns.code] {
-            return "\(ns.domain)(\(ns.code)) \(name)"
-        }
-        return "\(Self.sanitizedErrorDomain(ns.domain))(\(ns.code))"
-    }
-
-    /// Domain strings safe to print verbatim: Foundation/CFNetwork system constants and this
-    /// module's own Swift error types (`AetherEngine.<Type>`). Anything else may be a third-party
-    /// or host-defined string carrying sensitive text, so it is reduced to a deterministic
-    /// fingerprint that still lets two occurrences of the same domain be told apart.
-    static func sanitizedErrorDomain(_ domain: String) -> String {
-        if Self.safeErrorDomainPrefixes.contains(where: { domain.hasPrefix($0) }) { return domain }
-        var hash: UInt32 = 5381
-        for u in domain.utf8 { hash = hash &* 33 &+ UInt32(u) }
-        return "domain#\(String(hash, radix: 16))"
-    }
-
-    private static let safeErrorDomainPrefixes = [
-        "NSURLError", "NSCocoaError", "NSPOSIXError", "kCFError", "AetherEngine.",
-    ]
-
-    private static let urlErrorNames: [Int: String] = [
-        NSURLErrorTimedOut: "timeout",
-        NSURLErrorCancelled: "cancelled",
-        NSURLErrorCannotConnectToHost: "cannotConnect",
-        NSURLErrorCannotFindHost: "cannotFindHost",
-        NSURLErrorNetworkConnectionLost: "connLost",
-        NSURLErrorNotConnectedToInternet: "offline",
-        NSURLErrorSecureConnectionFailed: "tls",
-        NSURLErrorServerCertificateUntrusted: "tlsCert",
-    ]
-
-    /// Short request tag for `emitExtractDiag`: method + the Range header only — byte offsets the
-    /// host can map to a fetch, not the URL they were fetched from.
-    private static func requestTag(_ request: URLRequest) -> String {
-        let method = request.httpMethod ?? "GET"
-        if let range = request.value(forHTTPHeaderField: "Range") {
-            return "\(method) \(range)"
-        }
-        return method
-    }
-
-    /// Milliseconds since `start`, the elapsed figure every extract diagnostic carries.
-    private static func elapsedMs(since start: Date) -> Int {
-        Int(Date().timeIntervalSince(start) * 1000)
-    }
-
-    /// Latches `readDeadlineFired` and, on the FIRST latch since `beginReadDeadline` armed this
-    /// window, names the deadline on the host-visible channel for the still extractor — the read
-    /// then fails as ffmpeg's opaque "Read error" and nothing else says the reader's own deadline
-    /// was the cause. Once per armed window, so a stalled read cannot repeat the line.
-    private func noteReadDeadlineFired(_ phase: String) {
-        if !readDeadlineFired {
-            emitExtractDiag("read deadline fired during \(phase); aborting the read")
-        }
-        readDeadlineFired = true
     }
 
     /// Caps the Range a seekable read asks for, below `chunkSize`; nil lifts it. The I-frame side
@@ -6645,7 +6009,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     }
 
     private func fetchChunkAttempt(from offset: Int64, size: Int, forceSource: Bool) -> Data? {
-        let fetchStarted = Date()
         let usingCachedURL = !forceSource && cachedResolvedURL() != nil
         let target = forceSource ? url : requestURL()
         let rangeEnd = offset + Int64(size) - 1
@@ -6666,11 +6029,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                             invalidateResolvedURL()
                         }
                         EngineLog.emit("[AVIOReader] chunk fetch got HTTP \(status) at offset \(offset)\(usingCachedURL ? " (cached URL, will retry source)" : "")", category: .demux, level: .verbose)
-                        emitExtractDiag(
-                            "chunk GET refused: HTTP \(status) at offset \(offset) "
-                            + "via=\(usingCachedURL ? "cached" : "src") "
-                            + "attempt \(attempt + 1)/\(chunkMaxRetries) "
-                            + "(\(Self.elapsedMs(since: fetchStarted))ms)")
                         return nil
                     }
                     // VOD: 200 at offset > 0 = server ignored Range; silent corruption. Reject.
@@ -6699,29 +6057,15 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             } catch {
                 // Superseded / closed / past the read deadline: this read is disposable,
                 // bail at once instead of retrying into the abort (issue #27).
-                if isClosed || isReadInterrupted || isPastReadDeadline {
-                    let abortReason = isClosed ? "reader closed" : (isReadInterrupted ? "read interrupted" : "read deadline")
-                    emitExtractDiag(
-                        "chunk GET at offset \(offset) aborted: "
-                        + "\(abortReason) "
-                        + "attempt \(attempt + 1)/\(chunkMaxRetries)")
-                    return nil
-                }
+                if isClosed || isReadInterrupted || isPastReadDeadline { return nil }
                 lastError = error
                 if attempt < chunkMaxRetries - 1 {
-                    emitExtractDiag(
-                        "chunk GET at offset \(offset) attempt \(attempt + 1)/\(chunkMaxRetries) "
-                        + "failed: \(Self.extractErrorTag(error)); retrying")
                     Thread.sleep(forTimeInterval: Double(1 << attempt) * 0.5)
                 }
             }
         }
 
         EngineLog.emit("[AVIOReader] Fetch failed after \(chunkMaxRetries) retries at offset \(offset): \(lastError?.localizedDescription ?? "?")", category: .demux, level: .verbose)
-        emitExtractDiag(
-            "chunk GET failed after \(chunkMaxRetries) attempt(s) at offset \(offset): "
-            + (lastError.map { Self.extractErrorTag($0) } ?? "no error")
-            + " (\(Self.elapsedMs(since: fetchStarted))ms)")
         return nil
     }
 
@@ -6894,29 +6238,13 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                              session: URLSession? = nil) throws -> (Data, URLResponse) {
         // #377: every short fetch the reader makes (detour blocks, size probes, HEAD) funnels
         // through here, so this is the one place that has to take an origin slot for all of them.
-        // Scoped to the call: unlike the pump's, this request's life IS this function's.
         // Refusals are charged before the completion callback returns the slot. Early exit
         // releases the same lease idempotently.
-        let started = Date()
-        let tag = Self.requestTag(request)
         let slotURL = request.url ?? url
-        let ticket: OriginRequestBudget.Ticket?
-        do {
-            ticket = try requestTicket(
-                for: slotURL, label: "\(label) \(slotLabel)", timeout: slotWait)
-        } catch {
-            emitExtractDiag("\(tag) could not take an origin slot: \(Self.extractErrorTag(error))")
-            throw error
-        }
+        let ticket = try requestTicket(
+            for: slotURL, label: "\(label) \(slotLabel)", timeout: slotWait)
         let lease = OriginRequestBudget.Lease(ticket)
         defer { lease.release() }
-        // A slot the budget could not grant inside `shortFetchSlotWaitSeconds` still proceeds, so
-        // this is not a failure, but on a metered origin it is the difference between "the read
-        // deadline lost to the network" and "the read deadline lost to the queue".
-        if let ticket, !ticket.granted {
-            emitExtractDiag(
-                "\(tag) origin slot wait timed out after \(Int(ticket.waitedMs))ms; proceeding uncounted")
-        }
 
         let delegate = ChunkFetchDelegate(extraHeaders: headers(for: request.url),
                                           bodyLimit: Self.expectedBodyBytes(for: request), diagnosticContext: diagnosticContext)
@@ -6953,16 +6281,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         guard outcome == .signaled else {
             task.cancel()
             finishCancelledProbeRequest(semaphore)
-            let why: String
-            switch outcome {
-            case .timedOut:
-                why = "hit the \(Int(budget))s request deadline"
-            case .aborted:
-                why = isClosed ? "aborted: reader closed" : "aborted: read deadline"
-            case .signaled:
-                why = "aborted"
-            }
-            emitExtractDiag("\(tag) \(why) after \(Self.elapsedMs(since: started))ms")
             throw AVIOReaderError.requestTimeout
         }
 
@@ -6970,15 +6288,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // produces is not a failed fetch: the prefix the request asked for is in hand (#255).
         if let err = delegate.error, !delegate.truncated {
             noteTransportSecurityFailure(err)
-            emitExtractDiag(
-                "\(tag) transport error \(Self.extractErrorTag(err)) "
-                + "after \(Self.elapsedMs(since: started))ms")
             throw err
         }
-        guard let response = delegate.response else {
-            emitExtractDiag("\(tag) completed with no response after \(Self.elapsedMs(since: started))ms")
-            throw AVIOReaderError.noResponse
-        }
+        guard let response = delegate.response else { throw AVIOReaderError.noResponse }
         if delegate.truncated {
             EngineLog.emit(
                 "[AVIOReader] response body ran past the requested range; kept \(delegate.body.count) bytes and hung up (origin ignored Range?)",
@@ -7731,13 +7043,6 @@ final class SuffixRangeSupport: @unchecked Sendable {
         denied.removeAll()
         transportFailures.removeAll()
     }
-    /// Tests arm the denial directly to keep the speculative suffix request out of scenarios
-    /// where a second concurrent request is the variable under test (e.g. a one-slot origin).
-    func denyForTesting(_ url: URL) {
-        guard let key = Self.originKey(for: url) else { return }
-        lock.lock(); defer { lock.unlock() }
-        denied[key] = "armed by test"
-    }
 
     /// Forgets one origin. Test servers take ephemeral ports, so a port another test latched as
     /// declining can come back for a server that serves suffixes, and its open would skip the prefetch.
@@ -7843,14 +7148,7 @@ private final class TailPrefetchDelegate: EngineTLS.TaskDelegate, URLSessionData
 
     private func outcome(error: Error?) -> Outcome {
         if let (reason, verdict) = rejection { return .rejected(reason, verdict: verdict) }
-        if let error {
-            // A timeout says the network was slow this once, not that the origin cannot do
-            // suffix ranges: it must not strike toward the session-long denial. Genuinely
-            // refused forms still arrive as statuses above and keep their verdicts.
-            let verdict: Verdict = (error as? URLError)?.code == .timedOut
-                ? .unrelated : .transportFailure
-            return .rejected("transport: \(error.localizedDescription)", verdict: verdict)
-        }
+        if let error { return .rejected("transport: \(error.localizedDescription)", verdict: .transportFailure) }
         guard let start = spanStart else {
             return .rejected("no usable response header", verdict: .declinedByOrigin)
         }

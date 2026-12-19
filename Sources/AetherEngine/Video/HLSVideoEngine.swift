@@ -729,10 +729,6 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// mutable demuxer from the main actor while playback is reading or tearing down.
     private(set) var openedSourceIsSeekable = false
 
-    /// Test hook: seek-related logic reads this, and a test that never runs start() needs a way
-    /// to present the session as backed by a seekable source.
-    func markSourceSeekableForTesting(_ seekable: Bool) { openedSourceIsSeekable = seekable }
-
     /// Result of the stream-copy / FLAC-bridge / video-only cascade. Possible values:
     /// `"Stream-copy (EAC3+JOC Atmos)"`, `"Stream-copy (<CODEC>)"`, `"<CODEC> → FLAC bridge"`.
     /// nil when no audio pipeline is live.
@@ -940,9 +936,6 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// In-flight live reopen demuxer, registered before its blocking open so `stop()` can abort it
     /// (prevents orphan reconnect loops across channel zaps).
     var reopenDemuxer: Demuxer?
-    /// In-flight fallback demuxer inside `start()`, registered before its blocking open for the
-    /// same reason (restartLock-guarded, cleared when open returns).
-    var openingDemuxer: Demuxer?
     /// The #79 / #169 restart's replacement demuxer, from before its open until the restart installs
     /// or drops it, so `stop()` can abort that open and the seek after it (audit SEG-3 follow-up).
     private var restartReopenDemuxer: Demuxer?
@@ -1175,8 +1168,6 @@ public final class HLSVideoEngine: @unchecked Sendable {
 
     /// Coalesces burst seek restart requests (#35). Mutated only under `restartLock`.
     private var restartCoalescer = RestartCoalescer()
-    /// A detached forward-seek re-anchor belongs to exactly one user seek. Guarded by restartLock.
-    private var earlySeekEpoch: UInt64 = 0
 
     /// #65 wedge re-anchor storm guard (under `restartLock`). If AVPlayer never resumes requesting even
     /// after we re-anchor the producer on its real position, the producer re-wedges at the same spot;
@@ -2018,26 +2009,14 @@ public final class HLSVideoEngine: @unchecked Sendable {
             dem = preopened
             preopenedDemuxer = nil
         } else {
-            let opening = Demuxer()
-            // Registered BEFORE open() runs: a stop() landing while the source open is blocked
-            // markClosed()es it, the same abort in-flight load opens get on the engine side.
-            restartLock.lock()
-            openingDemuxer = opening
-            restartLock.unlock()
+            dem = Demuxer()
             do {
-                try opening.open(url: sourceURL, extraHeaders: sourceHTTPHeaders,
-                                 profile: openProfile.withRequestHeaders(requestHeaders)
-                                    .withLiveReopenURL(isLiveSession ? liveReopenURL : nil), isLive: isLiveSession)
+                try dem.open(url: sourceURL, extraHeaders: sourceHTTPHeaders,
+                             profile: openProfile.withRequestHeaders(requestHeaders)
+                                .withLiveReopenURL(isLiveSession ? liveReopenURL : nil), isLive: isLiveSession)
             } catch {
-                restartLock.lock()
-                openingDemuxer = nil
-                restartLock.unlock()
                 throw Self.openFailure(from: error)
             }
-            restartLock.lock()
-            openingDemuxer = nil
-            restartLock.unlock()
-            dem = opening
         }
         demuxer = dem
         openedSourceIsSeekable = dem.isSourceSeekable
@@ -4384,7 +4363,6 @@ public final class HLSVideoEngine: @unchecked Sendable {
         // while the pump exits a parked HTTP byte-range read).
         restartLock.lock()
         sessionEpoch &+= 1
-        earlySeekEpoch &+= 1
         retentionClaim?.release()
         retentionClaim = nil
         let p = producer
@@ -4433,10 +4411,6 @@ public final class HLSVideoEngine: @unchecked Sendable {
         ownedCodecParams = []
         let reopening = reopenDemuxer
         reopenDemuxer = nil
-        // A demuxer mid-open inside start() is not yet `demuxer`; without this slot a stop()
-        // during that open left it reconnecting past teardown.
-        let opening = openingDemuxer
-        openingDemuxer = nil
         let restartReopening = restartReopenDemuxer
         restartReopenDemuxer = nil
         // #199: factory-vended ingest reader feeding the current demuxer; session-owned, closed here.
@@ -4445,7 +4419,6 @@ public final class HLSVideoEngine: @unchecked Sendable {
         segmentPlan = []
         restartLock.unlock()
         reopening?.markClosed()
-        opening?.markClosed()
         // The restart that opened it closes it once it sees the epoch moved.
         restartReopening?.markClosed()
         // Close before waitForFinish: cancels the reader's FIFO so a pump parked in a blocking
@@ -6116,21 +6089,15 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// #178: called by the engine when a NEW user seek is dispatched. A recovery re-anchor still
     /// holding the coalescer's authoritative slot belongs to the superseded seek; left in place it
     /// would drop the new seek's segment-driven restart and land the producer on the stale
-    /// recovery position. An early re-anchor can also be queued as an ordinary pending target,
-    /// even if the new seek's segment is resident and triggers no replacement restart. Remove only
-    /// those two superseded targets; unrelated pending requests keep their newest-wins flow.
-    @discardableResult
-    func releaseSupersededAuthoritativeRestart() -> UInt64 {
+    /// recovery position. Runs before the host seek so AVPlayer's new segment GETs never race a
+    /// locked slot.
+    func releaseSupersededAuthoritativeRestart() {
         restartLock.lock()
-        earlySeekEpoch &+= 1
         restartCoalescer.clearSupersededAuthoritativePending()
-        restartCoalescer.clearSupersededEarlySeekPending()
-        let epoch = earlySeekEpoch
         restartLock.unlock()
-        return epoch
     }
 
-    func requestRestart(at idx: Int, authoritative: Bool = false, earlySeekEpoch expectedEpoch: UInt64? = nil) {
+    func requestRestart(at idx: Int, authoritative: Bool = false) {
         // A sequential origin has no restart. performRestart's demuxer seek has nowhere to land
         // on a non-seekable pb, and it ignores that failure: the new producer would keep reading
         // wherever the stream stands (or from byte 0 after a fresh reopen) and label those bytes
@@ -6149,13 +6116,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
         // AE#1217: a restart the player's own read-ahead caused is not published as a seek.
         let readAhead = provider?.takeReadAheadRestart(idx) ?? false
         restartLock.lock()
-        guard expectedEpoch == nil || expectedEpoch == earlySeekEpoch else {
-            restartLock.unlock()
-            return
-        }
         if readAhead { readAheadRestartTargets.insert(idx) }
-        let shouldRun = restartCoalescer.begin(
-            idx, authoritative: authoritative, earlySeek: expectedEpoch != nil)
+        let shouldRun = restartCoalescer.begin(idx, authoritative: authoritative)
         let seekTime = segmentStartSecondsLocked(idx) // under lock; segmentPlan guarded by restartLock (#38)
         restartLock.unlock()
         guard shouldRun else {
@@ -6244,29 +6206,6 @@ public final class HLSVideoEngine: @unchecked Sendable {
     func producerCoversPlaylistTime(_ seconds: Double) -> Bool {
         guard let prov = provider else { return true }
         return prov.activeMarchCovers(segmentIndexForPlaylistTime(seconds))
-    }
-
-    /// A forward seek landing past the march's near front on a non-resident segment gets the
-    /// same re-anchor the seek deadline fires `nativeSeekReconcileBudgetSeconds` late — fired
-    /// here, at seek time, so the producer builds the target instead of the dead ground in
-    /// between. AVPlayer's request for the target rides the in-flight restart (#93). Callers
-    /// must run this off the main actor: requestRestart blocks on the old pump's teardown.
-    func reanchorForwardSeekTargetIfLagging(playlistSeconds: Double, seekEpoch: UInt64) {
-        // Sequential VOD must let the existing pump march to a nearby segment; even a short
-        // proactive restart would make requestRestart surface a terminal source failure. A source
-        // the demuxer cannot seek pays the teardown+rebuild cost of the restart even though the
-        // demuxer seek inside it returns false and the restart then lands nowhere new.
-        guard !isLiveSession, !sequentialOriginPinsProducerToZero, openedSourceIsSeekable,
-              let prov = provider else { return }
-        restartLock.lock()
-        let current = seekEpoch == earlySeekEpoch
-        restartLock.unlock()
-        guard current else { return }
-        let idx = segmentIndexForPlaylistTime(playlistSeconds)
-        guard prov.seekTargetNeedsReanchor(idx) else { return }
-        // requestRestart checks the epoch again under its coalescer lock: a newer seek can arrive
-        // while the cache/provider checks above run, without ever blocking the main actor on I/O.
-        requestRestart(at: idx, earlySeekEpoch: seekEpoch)
     }
 
     /// #941: whether the pump being replaced had already read up to `restartIndex`: it opened at or

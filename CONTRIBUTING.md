@@ -101,8 +101,6 @@ New public API therefore belongs in `docs/api.md` in the commit that adds it. Be
 
 ## Releases and host pins
 
-For the Themby fork's single-`main` workflow, local patch inventory, and branch migration checks, see [fork maintenance](docs/fork-maintenance.md). Upstream tags and fork integration tags are distinct; a merge is not a verified release until its regression and host checks pass.
-
 Maintainers cut releases as tags plus a GitHub Release with notes. Host apps pin a release by its commit SHA and move to a new release after it is published. You do not need to touch the host repos in your PR.
 
 ### Device check for native subtitle renditions

@@ -484,6 +484,14 @@ public final class Demuxer: @unchecked Sendable {
     private let closeRequestLock = NSLock()
     private var closeRequested = false
     private var isCloseRequested: Bool { closeRequestLock.withLock { closeRequested } }
+    #if DEBUG
+    var isCloseRequestedForTesting: Bool { isCloseRequested }
+    /// Whether an `av_read_frame` is running on this demuxer right now.
+    var isReadInFlightForTesting: Bool { packetReadState.withLock { $0.inFlight } }
+    /// Set when `markClosed()` found a read running, the abort the AE#1288 demux loop must never see.
+    private let markedClosedDuringReadLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    var markedClosedDuringReadForTesting: Bool { markedClosedDuringReadLock.withLock { $0 } }
+    #endif
     private var openProfile: DemuxerOpenProfile = .playback
 
     /// Audit NAT-7: the stream pointers `stream(at:)` hands out, copied out of `formatContext`
@@ -3959,7 +3967,14 @@ public final class Demuxer: @unchecked Sendable {
                                category: .demux)
             }
         }
+        packetReadState.withLock { $0 = (inFlight: true, interrupted: false) }
         let ret = av_read_frame(ctx, packet)
+        packetReadState.withLock { state in
+            // A seek's interrupt ends with the read it was aimed at, so the next holder of
+            // `accessLock` (the seek's reposition, or a Cues load before it) reads normally.
+            if state.interrupted { avioProvider?.clearReadInterrupt() }
+            state = (inFlight: false, interrupted: false)
+        }
         if Int(ctx.pointee.nb_streams) != streamTableSize {
             // A PMT update can add an undescribed private PID mid-playback. Discard it before its first
             // PES, or that PES starts the same content sniff the probe kept out. (#1087)
@@ -4090,7 +4105,7 @@ public final class Demuxer: @unchecked Sendable {
             EngineLog.emit("[Demuxer] Seek to \(seconds)s failed: \(ret)", category: .demux)
             #endif
         }
-        finishByteSpaceRepositionLocked(ctx)
+        finishByteSpaceRepositionLocked(ctx, landedTimestampSeek: ret >= 0)
         return ret >= 0
     }
 
@@ -4175,7 +4190,7 @@ public final class Demuxer: @unchecked Sendable {
                 category: .demux
             )
         }
-        finishByteSpaceRepositionLocked(ctx)
+        finishByteSpaceRepositionLocked(ctx, landedTimestampSeek: ret >= 0)
         return ret >= 0
     }
 
@@ -4193,11 +4208,33 @@ public final class Demuxer: @unchecked Sendable {
     /// The steps every `avformat_seek_file` reposition ends with. The second `clearLatchedReadStateLocked`
     /// matters for the ones that ran under a read deadline: a read the deadline cut must not outlive it
     /// (AE#944). Caller holds `accessLock`.
-    private func finishByteSpaceRepositionLocked(_ ctx: UnsafeMutablePointer<AVFormatContext>) {
-        avformat_flush(ctx)  // prevents assertion failures in matroskadec.c
+    ///
+    /// `landedTimestampSeek` is set after an `avformat_seek_file` to a time that landed. libavformat flushed
+    /// its read state itself before that seek, and a demuxer on the generic index then set the stream's
+    /// running timestamp to where it landed. Its packets carry no timestamps of their own and are numbered
+    /// from that value, so a second flush restarted them at 0 at the landing. On the audio-only host a
+    /// seek to 30 s then read the rest of the file as already played and ended the item at once (AE#1288).
+    /// A seek that failed or that the read deadline cut short can leave a scan's packets and parser state
+    /// behind without that flush, so it keeps it, as does every other reposition.
+    private func finishByteSpaceRepositionLocked(_ ctx: UnsafeMutablePointer<AVFormatContext>,
+                                                 landedTimestampSeek: Bool = false) {
+        let genericIndex = ctx.pointee.iformat.map { $0.pointee.flags & AVFMT_GENERIC_INDEX != 0 } ?? false
+        if !Self.keepsLandingTimestamps(landedTimestampSeek: landedTimestampSeek, genericIndex: genericIndex) {
+            avformat_flush(ctx)  // prevents assertion failures in matroskadec.c
+        }
         clearLatchedReadStateLocked(ctx)
         resetSubpictureAssembly()  // #651: libavformat just dropped the parsers this stands in for
         lastReadClipIdx = -1  // AE#105: post-seek reads may land mid-clip; require a fresh clean crossing
+    }
+
+    /// Whether a reposition skips its trailing flush to keep the timestamp the seek left behind. Only for
+    /// a time seek that landed, on a demuxer of libavformat's generic index, which numbers its packets
+    /// from that timestamp. Those are raw MP3, AAC, AC-3, E-AC-3, DTS, WAV and TrueHD/MLP, and the raw
+    /// video elementary streams (H.264, HEVC, VC-1, MPEG-1/2, MPEG-4 Part 2, AV1 OBU). Matroska, MP4 and
+    /// MPEG-TS stamp their own packets. Raw H.264 and HEVC never land a time seek (no duration, no
+    /// timestamps to search), so they keep the flush. Measured in docs/measurements.md (AE#1288).
+    static func keepsLandingTimestamps(landedTimestampSeek: Bool, genericIndex: Bool) -> Bool {
+        landedTimestampSeek && genericIndex
     }
 
     /// A disc title seeks by its tables (Blu-ray EP maps, DVD time map) whichever entry point asks.
@@ -4258,6 +4295,11 @@ public final class Demuxer: @unchecked Sendable {
     /// session). Cleared before every reposition, and after one that ran under a deadline. A closed or
     /// stopped source keeps its error, so a real teardown still wins. Caller holds `accessLock`.
     private func clearLatchedReadStateLocked(_ ctx: UnsafeMutablePointer<AVFormatContext>) {
+        // A reposition owns the read position from here, so an `interruptActiveRead()` aimed at the
+        // read it replaced must not fail its own reads. Under `accessLock`, so the interrupted read
+        // has already returned: clearing any earlier (for example as the seek is queued) lets that
+        // read sleep on through the wake.
+        avioProvider?.clearReadInterrupt()
         guard !isCloseRequested, probeControl?.isStopped != true, let pb = ctx.pointee.pb else { return }
         pb.pointee.eof_reached = 0
         pb.pointee.error = 0
@@ -4436,12 +4478,21 @@ public final class Demuxer: @unchecked Sendable {
     @discardableResult
     func seekBounded(to seconds: Double, anchorStreamIndex: Int32 = -1,
                      timeout: TimeInterval) -> Bool {
+        seekBoundedOutcome(to: seconds, anchorStreamIndex: anchorStreamIndex, timeout: timeout) == .landed
+    }
+
+    private func seekBoundedOutcome(to seconds: Double, anchorStreamIndex: Int32, timeout: TimeInterval,
+                                    isSuperseded: (@Sendable () -> Bool)? = nil) -> RepositionOutcome {
         // AE#1249: a read parked at a growing recording's edge holds `accessLock` until the next segment.
         timeSeekableReader?.wakeForReposition()
         accessLock.lock()
         defer { accessLock.unlock() }
-        guard let ctx = formatContext else { return false }
-        guard probeControl?.isStopped != true, !isCloseRequested else { return false }
+        // AE#1285: checked again under the lock. A seek that passed the queue-side check can wait here
+        // behind a parked read that a newer seek interrupts, and running it then would spend the
+        // newer seek's wake on a stale target.
+        if isSuperseded?() == true { return .superseded }
+        guard let ctx = formatContext else { return .stalled }
+        guard probeControl?.isStopped != true, !isCloseRequested else { return .stalled }
         // A stream-anchored seek carries the target in that stream's own time base; only the -1
         // form is expressed in AV_TIME_BASE units.
         var anchor: Int32 = -1
@@ -4452,7 +4503,7 @@ public final class Demuxer: @unchecked Sendable {
             anchor = anchorStreamIndex
             timeBase = tb
         }
-        guard let timestamp = Self.ticks(forSeconds: seconds, timeBase: timeBase) else { return false }
+        guard let timestamp = Self.ticks(forSeconds: seconds, timeBase: timeBase) else { return .stalled }
         // #409: the read position moves, so the repair drops its picture-order anchor and
         // re-anchors on the next keyframe (a seek always lands on one).
         noteCompositionRepairSeekLocked()
@@ -4463,12 +4514,12 @@ public final class Demuxer: @unchecked Sendable {
         if let reader = timeSeekableReader {
             dropPeekedPacketsLocked()
             guard repositionTimeSeekable(reader, toSourceSeconds: seconds, streamIndex: anchorStreamIndex) else {
-                return false
+                return .stalled
             }
             resetAfterTimeSeek(ctx)
-            return true
+            return .landed
         }
-        guard beginByteSpaceRepositionLocked(ctx) else { return false }
+        guard beginByteSpaceRepositionLocked(ctx) else { return .stalled }
         // #112 round 9: the deadline lives on the provider protocol. Casting to AVIOReader here left a
         // disc-adapter source (CustomIOReaderBridge over HTTPDiscIOReader) unbounded: one positioning
         // seek on a remote ISO sat wedged ~230 s and every later re-arm queued behind it.
@@ -4479,18 +4530,18 @@ public final class Demuxer: @unchecked Sendable {
         if seekByDiscMapsLocked(ctx, sourceSeconds: seconds) {
             let completed = !(avioProvider?.readDeadlineFired ?? false) && probeControl?.isStopped != true
             clearLatchedReadStateLocked(ctx)  // AE#944: a read the deadline cut must not outlive it
-            return completed
+            return completed ? .landed : .stalled
         }
         let ret = avformat_seek_file(ctx, anchor, Int64.min, timestamp, Int64.max, 0)
-        finishByteSpaceRepositionLocked(ctx)
         // matroska may return success with a partial index after abort; deadline flag
         // is authoritative, not ret.
         let capped = avioProvider?.readDeadlineFired ?? false
         let stopped = probeControl?.isStopped == true
+        finishByteSpaceRepositionLocked(ctx, landedTimestampSeek: ret >= 0 && !capped && !stopped)
         // Fixed result flags only: FFmpeg refusal, read deadline, cancellation. No source identity.
         let flags = (ret < 0 ? 1 : 0) | (capped ? 2 : 0) | (stopped ? 4 : 0)
         EngineLog.emit("[DemuxReposition] flags=\(flags)", category: .swPlayback)
-        return ret >= 0 && !capped && !stopped
+        return ret >= 0 && !capped && !stopped ? .landed : .stalled
     }
 
     /// How an off-actor reposition ended (#254). Named to mirror `SeekEvent.Outcome` so the engine's
@@ -4517,7 +4568,8 @@ public final class Demuxer: @unchecked Sendable {
     /// `queue` must be serial, so repositions stay in issue order, and must not be the queue the
     /// caller's demux loop occupies (that block never returns, so the seek would never run).
     /// `isSuperseded` is evaluated ON that queue, immediately before the FFmpeg call: a scrub burst
-    /// then collapses onto its last target instead of paying one lock wait per seek.
+    /// then collapses onto its last target instead of paying one lock wait per seek. It is checked
+    /// once more after `accessLock` is taken, because a newer seek can arrive during that wait.
     func seekBounded(to seconds: Double, anchorStreamIndex: Int32 = -1, timeout: TimeInterval,
                      on queue: DispatchQueue,
                      isSuperseded: (@Sendable () -> Bool)? = nil) async -> RepositionOutcome {
@@ -4527,9 +4579,9 @@ public final class Demuxer: @unchecked Sendable {
                     continuation.resume(returning: .superseded)
                     return
                 }
-                let completed = seekBounded(to: seconds, anchorStreamIndex: anchorStreamIndex,
-                                            timeout: timeout)
-                continuation.resume(returning: completed ? .landed : .stalled)
+                continuation.resume(returning: seekBoundedOutcome(
+                    to: seconds, anchorStreamIndex: anchorStreamIndex, timeout: timeout,
+                    isSuperseded: isSuperseded))
             }
         }
     }
@@ -4859,14 +4911,12 @@ public final class Demuxer: @unchecked Sendable {
         avioProvider?.endReadDeadline()
     }
 
-    /// True once the armed read deadline has aborted a read in the current `beginReadDeadline`
-    /// window. Still-extraction diagnostics read this: the reader-side extract line carries the
-    /// transport detail, this is what lets the decode call site say the deadline was the cause.
-    var readDeadlineFired: Bool { avioProvider?.readDeadlineFired ?? false }
-
     /// Fast lock-free unblock: AVIO read callback returns -1, av_read_frame returns
     /// at once. No resource freeing. Call before close() when cancelling a pump.
     func markClosed() {
+        #if DEBUG
+        if isReadInFlightForTesting { markedClosedDuringReadLock.withLock { $0 = true } }
+        #endif
         interrupt.requestClose()
         closeRequestLock.lock()
         closeRequested = true
@@ -4880,6 +4930,21 @@ public final class Demuxer: @unchecked Sendable {
     /// Safe to call outside `accessLock` so a blocked `readPacket()` unwinds and releases `accessLock`.
     func interruptActiveRead() {
         avioProvider?.interruptActiveRead()
+    }
+
+    /// AE#1285: whether `av_read_frame` holds `accessLock` right now, and whether a seek cut it.
+    private let packetReadState = OSAllocatedUnfairLock<(inFlight: Bool, interrupted: Bool)>(
+        initialState: (inFlight: false, interrupted: false))
+
+    /// Wake a packet read that is parked for a position a seek just replaced, and only that. A
+    /// reposition or Cues load holding `accessLock` is left alone: matroska keeps a Cues parse cut
+    /// short as a partial index for the rest of the session. Safe to call outside `accessLock`.
+    func interruptParkedPacketRead() {
+        packetReadState.withLock { state in
+            guard state.inFlight else { return }
+            state.interrupted = true
+            avioProvider?.interruptActiveRead()
+        }
     }
 
     /// Clear a prior `interruptActiveRead()` latch on the provider and reset any transient

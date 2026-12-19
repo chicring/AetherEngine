@@ -38,12 +38,15 @@ struct HLSLocalServerReclaimedListenerTests {
     }
 
     @Test("AE#1217: a stopped server is not brought back")
-    func stoppedServerStaysStopped() throws {
+    func stoppedServerStaysStopped() async throws {
         let server = HLSLocalServer(provider: StubProvider())
         try server.start()
+        let port = server.port
+        #expect(HLSLocalServer.isLoopbackPortAccepting(port: port))
         server.stop()
         #expect(!server.ensureListening())
         #expect(server.port == 0)
+        try await waitFor { !HLSLocalServer.isLoopbackPortAccepting(port: port) }
     }
 
     /// Status of one plain GET on a thread of its own, 0 when nothing answered.

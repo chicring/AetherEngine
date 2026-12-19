@@ -30,15 +30,6 @@ final class ThrottledOriginServer: @unchecked Sendable {
         /// ended SHORT of its Content-Length - the observable behind the sequential reader's
         /// EIO-not-EOF distinction (a lost source must not read as end-of-media).
         case serveThenDrop(afterBytes: Int64)
-        /// The throttled-CDN shape: answer 206, deliver `afterBytes` normally, then keep the
-        /// socket alive dripping `tickBytes` every `tickUs` forever. Every drip is a delivery,
-        /// so a gap watchdog re-arms on each one while the read starves all the same.
-        case serveThenTrickle(afterBytes: Int64, tickBytes: Int, tickUs: useconds_t)
-        /// True blackhole: the request was accepted and read, and NOTHING is ever written back —
-        /// not even a response line. Unlike `serveThenGoSilent(afterBytes: 0)` (headers, then
-        /// silence), the client cannot tell a hung handshake from an origin sitting on the GET.
-        /// The serving thread parks on the socket until the client hangs up or `stop()` runs.
-        case blackhole
         /// Audit DMX-5: a 206 that starts `start` rather than where it was asked, the way an edge
         /// that aligns ranges to its own chunk boundary answers. The body is that range's.
         case serve206From(start: Int64)
@@ -105,11 +96,6 @@ final class ThrottledOriginServer: @unchecked Sendable {
     private let throttleUs: useconds_t
     private let firstByteDelayUs: @Sendable (_ isSuffix: Bool) -> useconds_t
     private let respond: @Sendable (_ requestIndex: Int, _ offset: Int64, _ path: String) -> Directive
-    /// Optional override consulted before `respond`: returns a Directive, or nil to fall through
-    /// to `respond`. Carries `isSuffix` so a test can target "the first non-suffix data request"
-    /// (the suffix tail prefetch is otherwise indistinguishable by offset alone), and `rangeEnd`
-    /// so a data connection's large range can be told apart from a byte-0 size probe.
-    private let respondEx: @Sendable (_ requestIndex: Int, _ offset: Int64, _ rangeEnd: Int64?, _ path: String, _ isSuffix: Bool) -> Directive?
     /// #388: how many requests this origin tolerates at once before it answers 509, the way a
     /// connection-capped panel does. nil keeps every existing test on the unmetered behaviour.
     private let refuseAboveConcurrency: Int?
@@ -198,9 +184,7 @@ final class ThrottledOriginServer: @unchecked Sendable {
           ignoreRangeEnd: Bool = false,
           patternedBody: Bool = false,
           firstByteDelayUs: @escaping @Sendable (_ isSuffix: Bool) -> useconds_t = { _ in 0 },
-          respond: @escaping @Sendable (_ requestIndex: Int, _ offset: Int64, _ path: String) -> Directive = { _, _, _ in .serve206 },
-          respondEx: @escaping @Sendable (_ requestIndex: Int, _ offset: Int64, _ rangeEnd: Int64?, _ path: String, _ isSuffix: Bool) -> Directive? = { _, _, _, _, _ in nil }) {
-        self.respondEx = respondEx
+          respond: @escaping @Sendable (_ requestIndex: Int, _ offset: Int64, _ path: String) -> Directive = { _, _, _ in .serve206 }) {
         self.totalSize = totalSize
         self.ignoreRangeEnd = ignoreRangeEnd
         self.patternedBody = patternedBody
@@ -331,10 +315,9 @@ final class ThrottledOriginServer: @unchecked Sendable {
 
         var silentAfter: Int64? = nil
         var dropAfter: Int64? = nil
-        var trickle: (after: Int64, tick: Int, us: useconds_t)? = nil
         var answersWholeSource = false
         var bodyShift: Int64 = 0
-        switch respondEx(requestIndex, offset, rangeEnd, path, isSuffix) ?? respond(requestIndex, offset, path) {
+        switch respond(requestIndex, offset, path) {
         case .serve206:
             break
         case .serve200:
@@ -348,8 +331,6 @@ final class ThrottledOriginServer: @unchecked Sendable {
             silentAfter = max(0, afterBytes)
         case .serveThenDrop(let afterBytes):
             dropAfter = max(0, afterBytes)
-        case .serveThenTrickle(let afterBytes, let tickBytes, let tickUs):
-            trickle = (max(0, afterBytes), max(1, tickBytes), max(0, tickUs))
         case .status(let code, let retryAfter):
             let header = "HTTP/1.1 \(code) Status\r\n"
                 + (retryAfter.map { "Retry-After: \($0)\r\n" } ?? "")
@@ -374,16 +355,6 @@ final class ThrottledOriginServer: @unchecked Sendable {
         case .dropConnection:
             // Returning false ends `serve`, which closes the fd exactly once.
             shutdown(fd, SHUT_RDWR)
-            return false
-        case .blackhole:
-            // Park on the socket: a client close (n == 0) or `stop()`'s shutdown (n < 0) ends it.
-            // `firstByteDelayUs` below is never reached for this request, which is what makes the
-            // shape a blackhole rather than a slow answer.
-            var drain = [UInt8](repeating: 0, count: 4096)
-            while !stopped {
-                let n = recv(fd, &drain, drain.count, 0)
-                if n <= 0 { return false }
-            }
             return false
         }
 
@@ -434,28 +405,9 @@ final class ThrottledOriginServer: @unchecked Sendable {
                 while !stopped { usleep(200_000) }
                 return false
             }
-            // The drip point: the socket stays open and answers with `tick` bytes every
-            // `us`, bounded by the promised range. Once the range is spent the connection
-            // parks like the silent variant. `stop()` is what releases this thread.
-            if let trickle, served >= trickle.after {
-                while served < remaining && !stopped {
-                    var pending = trickle.us
-                    while pending > 0 && !stopped {
-                        let slice = min(pending, 100_000)   // usleep is only defined below one second
-                        usleep(slice)
-                        pending -= slice
-                    }
-                    let tickN = min(Int64(trickle.tick), remaining - served)
-                    guard writeBody(fd, Array(chunk[0..<Int(tickN)])) else { return false }
-                    served += tickN
-                }
-                while !stopped { usleep(200_000) }
-                return false
-            }
             var n = Int(min(Int64(chunkBytes), remaining - served))
             if let silentAfter { n = Int(min(Int64(n), silentAfter - served)) }
             if let dropAfter { n = Int(min(Int64(n), dropAfter - served)) }
-            if let trickle { n = Int(min(Int64(n), trickle.after - served)) }
             let body = patternedBody
                 ? Self.patternBytes(at: offset + bodyShift + served, count: n)
                 : Array(chunk[0..<n])

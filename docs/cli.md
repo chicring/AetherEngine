@@ -10,7 +10,7 @@
 - [Shared flags](#shared-flags)
 - Inspect a source: [probe](#probe), [pktdump](#pktdump), [disc-inspect](#disc-inspect)
 - Serve over loopback HLS: [serve](#serve), [validate](#validate), [segverify](#segverify)
-- Play and measure: [play](#play), [swdecode](#swdecode), [seektest](#seektest), [extract](#extract), [scrubpreview](#scrubpreview), [dualsubs](#dualsubs), [audio](#audio), [audiotap](#audiotap), [bgaudio](#bgaudio)
+- Play and measure: [play](#play), [swdecode](#swdecode), [seektest](#seektest), [extract](#extract), [scrubpreview](#scrubpreview), [dualsubs](#dualsubs), [audio](#audio), [audiotap](#audiotap), [gapless](#gapless), [bgaudio](#bgaudio)
 - Custom byte sources: [customio](#customio), [smbtest](#smbtest)
 - Live: [live](#live), [dvr](#dvr), [hlsfixture](#hlsfixture), [hlslive](#hlslive)
 - Dolby Vision: [dovitest](#dovitest), [feltest](#feltest), [dvsurvey](#dvsurvey), [eltype](#eltype), [elsurvey](#elsurvey), [elframe](#elframe), [felcurves](#felcurves), [felcheck](#felcheck), [dmpass](#dmpass)
@@ -49,7 +49,7 @@ Most subcommands take a media source URL (`file://` or `http(s)://`). A local `.
 | Look at what the engine serves over HLS | [`serve`](#serve), [`validate`](#validate), [`segverify`](#segverify) | The loopback playlists and segments, Apple's validator report, and per-segment independence. |
 | Look at raw demuxer timing | [`pktdump`](#pktdump) | dts / pts / keyframe per packet, per open profile. |
 | Debug subtitles | [`play --subs <lang>`](#flags), [`dualsubs`](#dualsubs), [`play --host-calls nativesubs,...`](#native-subtitle-rendition-drills) | The cue log, two tracks at once, and the native rendition path. |
-| Debug audio | [`play --audio-stats`](#audio-stats---audio-stats), [`audiotap`](#audiotap), [`audio`](#audio) | PCM continuity and lead, the decoded tap as a WAV, and the audio-only pipeline. |
+| Debug audio | [`play --audio-stats`](#audio-stats---audio-stats), [`audiotap`](#audiotap), [`audio`](#audio), [`gapless`](#gapless) | PCM continuity and lead, the decoded tap as a WAV, the audio-only pipeline, and the join into a preloaded track. |
 | Debug a live channel | [`play --live <url>`](#live-loads) against your origin, [`live`](#live) on the built-in fixture, [`hlsfixture`](#hlsfixture) to build an origin | A live session, a scripted live run with failure knobs, or a local HLS origin with fault knobs. |
 | Test DVR rewind | [`dvr`](#dvr) | The rewind matrix on the native and software paths. |
 | Test a custom `IOReader` or SMB | [`customio`](#customio), [`smbtest`](#smbtest) | A file played through a custom reader, or read off an SMB share. |
@@ -61,7 +61,7 @@ Most subcommands take a media source URL (`file://` or `http(s)://`). A local `.
 
 ## Subcommands at a glance
 
-Thirty subcommands plus the bare-URL `serve` alias.
+Thirty-two subcommands plus the bare-URL `serve` alias.
 
 | Subcommand | Purpose |
 |---|---|
@@ -79,6 +79,7 @@ Thirty subcommands plus the bare-URL `serve` alias.
 | [`dualsubs <file>`](#dualsubs) | Render two subtitle tracks at once and print both cue lists. |
 | [`audio <url>`](#audio) | Play through the audio-only pipeline. |
 | [`audiotap <url>`](#audiotap) | Decode the PCM audio tap headless and write a mono 48 kHz WAV. |
+| [`gapless <url1> <url2>`](#gapless) | Play into a preloaded audio-only track and measure the join from the rendered output. |
 | [`bgaudio <url>`](#bgaudio) | Check the software path's background-audio mode (the iOS keepalive). |
 | [`customio <path>`](#customio) | Play a file through a custom `IOReader`, including a live-spool shape. |
 | [`smbtest <smb-url>`](#smbtest) | Read a file off an SMB share (SMB 2.0.2 / 2.1) through the `AetherEngineSMB` reader. |
@@ -568,8 +569,8 @@ Other lines `play` prints:
 | 2 | The session goes to `.error` (for example the declining arm of `--no-sw-escalation`). |
 | 3 | The `--subs` track was never found, or a selected subtitle track produces no cues. |
 | 3 | A requested `--record` was refused, produced no bytes, or ended `.failed`. |
-| 4 | An `overlapseek` drill failed, a reload drill (`pausereload`, `playreload`, `extplayreload`) moved the clock when it should not or stood still when it should not, `ratehold` lost the rate at the resume or later, or `stallclock` reproduced AE#549. |
-| 5 | An `overlapseek`, `ratehold` or `stallclock` drill was inconclusive, a reload drill ran shorter than about 20 s, or the `still` drill's session ended before its first aim. |
+| 4 | An `overlapseek` drill failed, the `rescrub` drill never played on from its second target, a reload drill (`pausereload`, `playreload`, `extplayreload`) moved the clock when it should not or stood still when it should not, `ratehold` lost the rate at the resume or later, or `stallclock` reproduced AE#549. |
+| 5 | An `overlapseek`, `ratehold` or `stallclock` drill was inconclusive, the `rescrub` drill did not run, a reload drill ran shorter than about 20 s, or the `still` drill's session ended before its first aim. |
 | 6 | The `still` drill: nothing hit. |
 | 64 | A flag the build cannot honour: `--cycle-el` without the `DualLayerDolbyVision` trait, `--dv-pin` in a release build or without the trait, or a `--dv-pin` spec with no capture rule. |
 
@@ -585,7 +586,6 @@ Other lines `play` prints:
 | `--start-position S` | Resume anchor, see [Shared flags](#shared-flags). Also judged, see [Resume landing](#resume-landing-ae724). | none |
 | `--paused` | Mounts with `autoplay = false`. | off |
 | `--timeline-origin S` | `LoadOptions.timelineOrigin` with `nativeRemoteHLS`: the HLS URL shows the item from S seconds on. Each `timelineGapSeek` prints a `TIMELINEGAP` line. | off |
-| `--switch-rate <rate>[@ms]` | Calls `setRate()` on the playing session at the given delay after load (default +10 s), repeatable. The run prints `cur` before and after each call; a playhead jump across a rate change is a bug (mpv #13513 shows up as an instant jump). | none |
 | `--host-calls <list>` | Replays host calls against the session. See [Host calls](#host-calls). | none |
 | `--seek-every N` | Seeks once every N ticks past tick 10 (or past `--seek-after`). | off |
 | `--seek-after N` | The tick the seeks start after. | 10 |
@@ -725,6 +725,7 @@ A misspelt call is not an error: it prints `HOSTCALL unknown '<call>'` and the r
 | `seekback` | Rewinds 20 s into the DVR window at t=15, returns to the live edge at t=30. |
 | `seekfar` / `seekfar@N` | Seeks past the produced window at t=15 (or t=N), so the landing needs a producer restart (#433). |
 | `overlapseek` | Three transport calls inside a seek's reposition window (#292). See [overlapseek](#overlapping-seeks---host-calls-overlapseek). |
+| `rescrub` | A second seek while the first is still loading. See [rescrub](#a-second-seek-while-the-first-loads---host-calls-rescrub). |
 | `pausehold` | Pause at t=10 and hold. See below. |
 | `pauseseek` | Pause at t=12, seek at t=15 while paused, resume at t=20. The seek goes to the first `--seek-pattern` value, else 20 s ahead of the playhead (at most 90% of the duration). |
 | `still` | Asks for scrub stills at three aims (#544, AE#605). See below. |
@@ -849,6 +850,15 @@ Pair it with `--sw`. It runs three drills at t=8. Each makes a transport call wh
 `seektest` cannot reach this, because it awaits every seek, so its bursts are strictly serial.
 
 Each drill first heals the session with pause + play, so a defect one drill provokes is not inherited by the next. Each reports its own PASS / FAIL / INCONCLUSIVE. `inWindow=NO` means the call arrived after the landing and the run proves nothing. Exit 4 when any drill fails, 5 when any is inconclusive. The defect reading (before #292): A and C landed the clock at `rate=0.0` while the engine reported `.playing`, and B silently kept playing through the pause.
+
+### A second seek while the first loads (`--host-calls rescrub`)
+
+A viewer's second scrub. At t=8 it seeks to the first `--seek-pattern` target, then one second later, while that seek still loads, to the second. Without a pattern the targets are 30% and 60% of the duration.
+
+- It prints how long the second `seek(to:)` took and how long until the clock ran 0.5 s past its target. The second number is the one a viewer feels.
+- Pair it with an origin that holds every new range a few seconds, so the first seek is still loading.
+- `inWindow=NO` means the first seek had already landed when the second was made.
+- It cannot be combined with `overlapseek`, which also seeks at t=8; aetherctl refuses the pair (exit 64).
 
 ### Live loads
 
@@ -1551,6 +1561,34 @@ The dialogue WAV must carry the 440 Hz tone and none of the 220 Hz one.
 | 0 | The tap was decoded and the WAV written. |
 | 1 | An error (load, reader, or routing in `--software` mode). |
 | 3 | `--software` only: no buffers at all, or buffers of digital silence. |
+
+## gapless
+
+Measures the join between an audio-only track and the one preloaded behind it (AE#1288).
+
+**Usage:** `aetherctl gapless [--path auto|software] [--lead S] [--capture S] [--out PATH.wav] <url1> <url2>`, or `aetherctl gapless --analyze <file.wav>`
+
+| Flag | Meaning | Default |
+|---|---|---|
+| `--path auto\|software` | `auto` lets the engine route, `software` sets `preferredDecodePath = .software` (the FFmpeg audio host). | `auto` |
+| `--lead S` | Seconds of `url1` played before the join. A lead at least as long as `url1` plays it from the start, with no seek. | 3 |
+| `--capture S` | Seconds recorded. | 6 |
+| `--out PATH.wav` | Writes the recording as mono Float32. | none |
+| `--analyze <file.wav>` | Runs only the check, on a WAV file. | |
+
+It loads `url1` audio-only, calls `preloadNext` with `url2`, seeks to `--lead` seconds before the end and plays. A CoreAudio process tap on aetherctl's own process records what goes to the speakers, so one capture covers the AVPlayer host and the FFmpeg host alike, and the speakers stay muted while it runs. It needs macOS 14.2 or later and asked for no permission on macOS 27.
+
+The last line is the result:
+
+```
+join=gapless host=ffmpeg silent_samples=0 boundary_ms=2905 dip_ms=0.0 phase_jump_samples=0.04 step_ratio=1.00 worst_at_ms=5973 verdict=clean
+```
+
+- `join`: what the engine did (`gapless`, `fallback`, or `none` when no advance came, exit 2). `host`: the host that played `url1`.
+- `boundary_ms`: when `didAdvanceToPreloaded` fired, counted from the start of the recording.
+- `silent_samples`, `dip_ms`, `phase_jump_samples`, `step_ratio`: the check, which assumes the pair is one 441 Hz sine cut in two. `verdict` is `clean`, `click` or `gap`.
+
+`Scripts/gapless-fixtures.sh <dir>` writes such pairs in FLAC, ALAC, AAC, MP3 with and without the LAME header and Opus, plus an offline reference join per format for `--analyze`. What each number means and the measured results: [measurements › Gapless joins](measurements.md#gapless-joins-aetherctl-gapless-ae1288).
 
 ## bgaudio
 

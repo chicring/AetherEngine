@@ -78,7 +78,6 @@ func printUsage() {
                  [--teletext-page N] [--switch-teletext-page <page|auto>[@ms]]
                  [--subtitle-offset-reach SECONDS] [--subtitle-delay-reach SECONDS] [--subtitle-advance-reach SECONDS]
                  [--audio-delay <ms>] [--switch-audio-delay <ms>[@ms]]... [--paused] [--timeline-origin S]
-                 [--switch-rate <rate>[@ms]]...
                  [--decryption-key [KID:]KEY]...
                  [--audio-shaping <spec>] [--switch-audio-shaping <spec>[@ms]]...
                  [--reload-applying <key>=<value>]... [--reload-applying-at <ms>]
@@ -142,6 +141,13 @@ func printUsage() {
       aetherctl audiotap [--duration S] [--out PATH.wav] [--remote | --software] [--dialogue] <url>
                          (#95: decode the loopback audio track to mono 48k WAV, print continuity stats;
                           --software runs a real session through the SW sink, exit 3 if it yields no audible PCM)
+      aetherctl gapless [--path auto|software] [--lead S] [--capture S] [--out PATH.wav] <url1> <url2>
+      aetherctl gapless --analyze <file.wav>
+                        (AE#1288: play the last --lead seconds of url1 (default 3; a lead past its
+                         length plays it from the start) with url2 preloaded, record the rendered PCM
+                         through a process tap and print the join, its silent samples and any jump in
+                         the signal; pairs from Scripts/gapless-fixtures.sh. --analyze runs the same
+                         check on a WAV, such as the two halves decoded and joined offline)
       aetherctl customio [--memory] [--forward-only] [--audio-only] [--reload] [--switch-audio] [--select-subs] [--extract] [--audio-index N] [--reload-decode-path automatic|software] <file>
       aetherctl customio --live [--rate-kbps N] [--seconds N] [--dvr-window N] [--report-size] [--no-wrap] [--malloc-census] [--foundation-reader] [--host-carry none|removeFirst|subdata] [--reload-at S] [--cancel-latches] [--reload-decode-path automatic|software] [--reader-axis absolute|join|mismatched] [--join-offset-mb N] [--vod-sequential SECONDS] [--seek-during-load S] [--play-during-load] <file.ts>
                          (AE#445: a host-owned live spool behind MediaSource.custom, paced at the mux rate,
@@ -778,6 +784,37 @@ if first == "audiotap" {
                  remote: remote, software: software, channels: dialogue ? .dialogue : .downmix))
 }
 
+// AE#1288: measure the join into a preloaded audio-only item.
+if first == "gapless" {
+    var rest = Array(args.dropFirst(2))
+    if let analyzePath = takeStringFlag("--analyze", from: &rest) {
+        rejectStrayFlags(rest, subcommand: "gapless")
+        exit(runGaplessAnalyze(path: analyzePath))
+    }
+    let pathName = takeStringFlag("--path", from: &rest) ?? "auto"
+    let lead = takeDoubleFlag("--lead", in: 1...60, from: &rest) ?? 3
+    let capture = takeDoubleFlag("--capture", in: 1...120, from: &rest) ?? 6
+    let outPath = takeStringFlag("--out", from: &rest)
+    let path: DecodePath
+    switch pathName {
+    case "auto": path = .automatic
+    case "software": path = .software
+    default:
+        print("ERROR: --path must be auto or software (got '\(pathName)')")
+        exit(64)
+    }
+    let urls = rest.filter { !$0.hasPrefix("--") }
+    rest.removeAll { !$0.hasPrefix("--") }
+    rejectStrayFlags(rest, subcommand: "gapless")
+    guard urls.count == 2 else {
+        print("Usage: aetherctl gapless [--path auto|software] [--lead S] [--capture S] [--out PATH.wav] <url1> <url2>")
+        print("       aetherctl gapless --analyze <file.wav>")
+        exit(64)
+    }
+    exit(runGapless(url1: parseSourceURL(urls[0]), url2: parseSourceURL(urls[1]), path: path,
+                    captureSeconds: capture, lead: lead, outPath: outPath))
+}
+
 if first == "hlsfixture" {
     let rest = Array(args.dropFirst(2))
     exit(runHLSFixture(args: rest))
@@ -939,6 +976,11 @@ if first == "play" {
     let dvrWindow = takeDoubleFlag("--dvr-window", from: &rest)
     let subsPick = takeStringFlag("--subs", from: &rest)
     let hostCalls = takeStringFlag("--host-calls", from: &rest).map { $0.split(separator: ",").map(String.init) } ?? []
+    // Both drills seek at tick 8, so together each one's verdict would depend on the other's seeks.
+    if hostCalls.contains("rescrub"), hostCalls.contains("overlapseek") {
+        print("ERROR: --host-calls rescrub and overlapseek both seek at t=8; run them separately")
+        exit(64)
+    }
     let audioStats = takeFlag("--audio-stats", from: &rest)
     // AE#1100: answers `liveReopenURL` by rewriting this query parameter to a fresh value per reopen,
     // the way a host mints a new HDHomeRun SessionID.
@@ -1217,18 +1259,6 @@ if first == "play" {
             milliseconds: ms,
             delayMilliseconds: parts.count == 2 ? (Int(parts[1]) ?? 20_000) : 20_000))
     }
-    // `<rate>[@ms]`, repeatable; delays are absolute ms after the load returns, not deltas.
-    var rateSwitches: [RateSwitchRequest] = []
-    while let spec = takeStringFlag("--switch-rate", from: &rest) {
-        let parts = spec.split(separator: "@", maxSplits: 1).map(String.init)
-        guard let rate = Float(parts[0]) else {
-            print("ERROR: --switch-rate takes <rate>[@ms], got '\(spec)'")
-            exit(64)
-        }
-        rateSwitches.append(RateSwitchRequest(
-            rate: rate,
-            delayMilliseconds: parts.count == 2 ? (Int(parts[1]) ?? 10_000) : 10_000))
-    }
     // AE#923: `--audio-shaping <spec>` is the load option, `--switch-audio-shaping <spec>[@ms]` the
     // runtime setter. A spec is `off` or a comma list of `ch=N`, `dialogue=DB`, `night`, `gain=DB`,
     // `loudness=LUFS`, `lfe=DB`, `binaural`.
@@ -1444,7 +1474,6 @@ if first == "play" {
                  teletextPage: teletextPage, teletextSwitch: teletextSwitch,
                  subtitleReach: subtitleReach,
                  audioDelayMs: audioDelayMs, audioDelaySwitches: audioDelaySwitches,
-                 rateSwitches: rateSwitches,
                  audioShaping: audioShaping, audioShapingSwitches: audioShapingSwitches,
                  pausedMount: pausedMount,
                  optionCorrection: optionCorrection,

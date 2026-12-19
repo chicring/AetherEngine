@@ -438,9 +438,6 @@ final class NativeAVPlayerHost {
     private var didSampleSettledRoute = false
     /// Latched transport intent; the readyToPlay observer re-asserts it if play() was swallowed during a replaceCurrentItem swap (keepNativeHost reload: AVPlayer drops rate to 0 and parks at readyToPlay+paused forever).
     private var playIntent = false
-    /// Distinguishes an explicitly paused item-less host (`pause()` / `setRate(0)`) from a freshly
-    /// constructed host mid-rebuild (AE#1187), where a non-zero `setRate` still carries play intent.
-    private var explicitlyPaused = false
     private var rateObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     /// AE#440: the waiting REASON changes without `timeControlStatus` changing. A live join goes
@@ -2451,14 +2448,12 @@ final class NativeAVPlayerHost {
     func play() {
         // Set intent before play() so readyToPlay observer can re-assert if the replaceCurrentItem swap swallowed it.
         playIntent = true
-        explicitlyPaused = false
         // Call play() immediately (no defer-until-ready): item.status never advances past .unknown until AVPlayer is told to play.
         avPlayer.play()
     }
 
     func pause() {
         playIntent = false
-        explicitlyPaused = true
         avPlayer.pause()
     }
 
@@ -2623,21 +2618,7 @@ final class NativeAVPlayerHost {
             if outcome == .acceptEnd { currentTime = playhead }
             return outcome == .yield
         }
-        // A pause that landed during the re-seek was swallowed by the tcs observer's
-        // `prematureEndRecoveryInFlight` guard, so intent is the only witness left: re-check it
-        // here rather than resuming behind the client's back. The end is still suppressed (true)
-        // — a paused session must not read as a completed one — and the publish below lands the
-        // swallowed .paused so the engine converges on the pause the user asked for.
-        // `didReachEnd` rides along for symmetry with the entry guard: an end the engine
-        // synthesized mid-re-seek (the #169 tail park) must not be played past either.
-        guard playIntent, !didReachEnd else {
-            prematureEndRecoveryInFlight = false
-            timeControlStatus = avPlayer.timeControlStatus
-            return true
-        }
-        // Through play(), not avPlayer.play(): the single writer that keeps the #122 intent
-        // latch consistent with the transport it drives.
-        self.play()
+        avPlayer.play()
         prematureEndRecoveryInFlight = false
         waitingReason = avPlayer.reasonForWaitingToPlay
         timeControlStatus = avPlayer.timeControlStatus
@@ -2730,11 +2711,7 @@ final class NativeAVPlayerHost {
                     // Superseded seek: leave the newer generation's flags intact.
                     if gen == self.seekGeneration {
                         self.seekInFlight = false
-                        // finished == false: the seek was cancelled, not landed. `actual` is the playhead
-                        // at the cancel instant, so stamping `currentTime` with it would yank the scrubber
-                        // to wherever `cancelPendingSeeks` left AVPlayer (#93 path) — only a real landing
-                        // may publish a position.
-                        if landed, actual.isFinite {
+                        if actual.isFinite {
                             self.currentTime = actual
                             // #49: settle renderedTime so sourceTime settles immediately, BUT only when the
                             // landed frame is actually presented (playing or paused shows the target frame).
@@ -2744,7 +2721,7 @@ final class NativeAVPlayerHost {
                             // ahead of the picture for the whole chase, because the 100ms periodic observer is
                             // silent while waiting and cannot walk it back. Hold renderedTime on the frozen
                             // frame; the observer settles it to the target when playback resumes.
-                            if AetherEngine.seekLandingSettlesToTarget(
+                            if landed, AetherEngine.seekLandingSettlesToTarget(
                                 bufferingTowardTarget: self.isBufferingTowardSeekTarget) {
                                 self.latestSeekRenderedTimePublished = true
                                 self.renderedTime = actual
@@ -2845,6 +2822,8 @@ final class NativeAVPlayerHost {
     }
 
     func setRate(_ value: Float) {
+        // Non-zero rate counts as play intent (must survive replaceCurrentItem swap like play() does).
+        playIntent = (value != 0)
         // #436: `play()` is rate 1.0 by definition, and it is re-issued from paths no client can see:
         // the readyToPlay re-assert after an item swap, interruption and background resume, the #287
         // premature-end recovery, plus AVKit's own transport and the remote command centre calling
@@ -2852,28 +2831,7 @@ final class NativeAVPlayerHost {
         // so recording the speed there is what makes it survive all of them, with no rate write in
         // anyone's resume window. Setting `rate` does not update it (AVPlayer.h), hence both.
         if value != 0 { avPlayer.defaultRate = value }
-        // A paused transport takes only the remembered speed: writing `rate` on a paused player
-        // starts playback behind the client's back while it still believes the transport is
-        // paused. "Paused" is the transport's own reading: `timeControlStatus` is the only witness
-        // an external AVKit / command-centre pause — or resume — leaves; `playIntent` only tracks
-        // engine-routed calls, so gating on it drops the rate change (and, via
-        // `transportIntentIsPlaying`, every stall recovery) for a session that was resumed
-        // externally (the same gate AudioAVPlayerHost.setRate takes).
-        // `waitingToPlayAtSpecifiedRate` is not a pause, so a speed change mid-rebuffer or during
-        // startup spin-up still applies live.
-        if value == 0 {
-            playIntent = false
-            explicitlyPaused = true
-            avPlayer.rate = 0
-        } else if (avPlayer.currentItem == nil && !explicitlyPaused)
-                    || avPlayer.timeControlStatus != .paused {
-            // An item-less player reads .paused forever without being paused — nothing exists for
-            // a rate write to start, so it is not the external-pause case the tcs gate exists for.
-            // It still honours explicit pause(): an item-less pause() must not be undone by a rate write,
-            // while a fresh host mid-rebuild (AE#1187) accepts the speed and latches playIntent.
-            playIntent = true
-            avPlayer.rate = value
-        }
+        avPlayer.rate = value
     }
 
     func setResumeRate(_ rate: Float) {
@@ -3197,7 +3155,6 @@ final class NativeAVPlayerHost {
         // Pause before item swap: keepNativeHost reload carries rate=1.0 across replaceCurrentItem; without this the new item auto-resumes and beats the waitForSwitch gate (audio leads video on episode autoplay, issue #15).
         // Clear playIntent so the previous session can't restart the next item at ITS readyToPlay.
         playIntent = false
-        explicitlyPaused = false
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)
         playerItem = nil
@@ -3671,11 +3628,7 @@ final class NativeAVPlayerHost {
             }
         }
         guard isFLAC, trackChannels > 2 else { return }
-        let session = AVAudioSession.sharedInstance()
-        let routeChannels = max(
-            session.currentRoute.outputs.first?.channels?.count ?? 0,
-            session.outputNumberOfChannels
-        )
+        let routeChannels = await AudioRouteDescription.channels().current
         guard routeChannels > 0, routeChannels < trackChannels else { return }
         EngineLog.emit(
             "[NativeAVPlayerHost] #\(sid) WARNING: FLAC bridge produced \(trackChannels)-channel "
@@ -3722,14 +3675,11 @@ final class NativeAVPlayerHost {
             }
         }
         guard !codecID.isEmpty else { return }
-        let session = AVAudioSession.sharedInstance()
-        let routeChannels = max(
-            session.currentRoute.outputs.first?.channels?.count ?? 0,
-            session.outputNumberOfChannels
-        )
+        let route = await AudioRouteDescription.channels()
+        let routeChannels = route.current
         guard surroundDownmixSuspected(
             trackChannels: trackChannels, routeChannels: routeChannels,
-            maximumRouteChannels: session.maximumOutputNumberOfChannels
+            maximumRouteChannels: route.maximum
         ) else { return }
         EngineLog.emit(
             "[NativeAVPlayerHost] #\(sid) WARNING: \(codecID) \(trackChannels)-channel "
@@ -3760,8 +3710,8 @@ final class NativeAVPlayerHost {
     /// Dump audio route channel capability post-load (route renegotiates on asset load; pre-load poll is stale). outputNumberOfChannels is the actual LPCM limit; EAC3/Atmos bypasses it via bitstream tunnel.
     nonisolated private static func dumpAudioRoute(sid: Int, phase: String) {
         // AE#684: the route's own latency rides on the line, per item, beside the item's start.
-        guard let route = AudioRouteDescription.current() else { return }
-        EngineLog.emit("[NativeAVPlayerHost] #\(sid) audioRoute \(route) (\(phase))", category: .engine)
+        // AE#1287: read off the main actor, these are the moments the route renegotiates.
+        AudioRouteDescription.log(category: .engine) { "[NativeAVPlayerHost] #\(sid) audioRoute \($0) (\(phase))" }
     }
 
     /// Read sr/ch/bits/layoutTag from CMAudioFormatDescription. Layout tag diagnoses where downmix occurs: unknown/stereo tag = AVPlayer parse layer; correct 7.1 tag = route/soundbar layer.

@@ -70,28 +70,6 @@ final class FrameCache {
         }
     }
 
-    /// Nearest stored thumbnail of the requested width whose bucket is within `maxDistance` of `seconds`.
-    /// Scrub jitter sits on bucket boundaries, so a strict key miss must not decide
-    /// whether a remote fetch happens: a frame decoded a few seconds away is a better
-    /// still than a spinner while an identical-looking neighbour gets decoded again.
-    /// Snapshot callers never reach this, frame-accurate mode stays exact.
-    func nearestThumbnail(to seconds: Double, within maxDistance: Double, targetWidth: Int = 0) -> CGImage? {
-        var bestKey: Key?
-        var bestDistance = maxDistance
-        for key in thumbnailStore.keys where key.width == CGFloat(targetWidth) {
-            let lo = key.position * thumbnailBucketSeconds
-            let hi = lo + thumbnailBucketSeconds
-            let distance = seconds < lo ? lo - seconds : (seconds >= hi ? seconds - hi : 0)
-            if distance <= bestDistance {
-                bestDistance = distance
-                bestKey = key
-            }
-        }
-        guard let key = bestKey else { return nil }
-        touch(&thumbnailOrder, key)
-        return thumbnailStore[key]
-    }
-
     func set(_ image: CGImage, mode: FrameMode, seconds: Double,
              targetWidth: Int = 0, maxSize: CGSize? = nil) {
         let key = key(seconds: seconds, mode: mode, targetWidth: targetWidth, maxSize: maxSize)

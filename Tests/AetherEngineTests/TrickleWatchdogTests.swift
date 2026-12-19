@@ -480,11 +480,7 @@ struct TrickleWatchdogTests {
 
         try await waitFor { reader.trickleEndCountForTesting > 0 || progress.done }
         let detectedAfter = Date().timeIntervalSince(dripStartedAt)
-        // Themby fork: the demand-side fast-stall ladder (FastStallReconnectTests) rebuilds a connection
-        // whose first drip is later than its 1 s poll, before the trickle floor's clock can run out. Either
-        // verdict replaces the drip; what must not happen is the drip being served to the end unjudged.
-        let replaced = origin.requests.contains { $0.at > dripStartedAt }
-        #expect(reader.trickleEndCountForTesting > 0 || replaced, "the drip was never judged")
+        #expect(reader.trickleEndCountForTesting > 0, "the drip was never judged")
         #expect(detectedAfter < 5 * stallTimeout,
                 "the trickle was ended \(detectedAfter)s after it started, over 5x the threshold")
         try await waitFor { progress.done }
