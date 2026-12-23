@@ -175,6 +175,8 @@ extension AetherEngine {
                     let backgroundSafe = true
                     #endif
                     let deferredPlay = self.noteAudioInterruptionEnded()
+                    // After the resume below, which reactivates the session the rebuild then runs in.
+                    defer { self.settleBitstreamRetryAfterInterruption() }
                     let firing = Self.interruptionEndShouldPlay(
                         armed: self.resumeAfterInterruption, shouldResume: shouldResume,
                         deferredPlay: deferredPlay, backgroundSafe: backgroundSafe)
@@ -508,6 +510,8 @@ extension AetherEngine {
             keepCustomReader: true,
             cacheCleanupReason: .sessionStopped
         )
+        // A suspended app holds no source bytes; the rebuild on return starts an empty store.
+        endSourceByteStore(keepsSharing: true)
         closeLiveIngestForBackground()
         releaseRemoteHLSStandInForBackground()
         // Session torn down; host will reload + repause on foreground return.
@@ -651,6 +655,7 @@ extension AetherEngine {
                 keepCustomReader: true,
                 cacheCleanupReason: .sessionStopped
             )
+            endSourceByteStore(keepsSharing: true)
             closeLiveIngestForBackground()
             releaseRemoteHLSStandInForBackground()
             state = .paused
