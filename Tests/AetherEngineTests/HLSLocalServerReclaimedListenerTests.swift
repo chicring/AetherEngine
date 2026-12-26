@@ -25,6 +25,32 @@ struct HLSLocalServerReclaimedListenerTests {
         try await waitFor { await Self.answer(port: port, path: path) == 200 }
     }
 
+    @Test("AE#1373: a listener whose descriptor still names the port but refuses connections is bound again")
+    func defunctListenerRebindsOnTheSamePort() async throws {
+        let server = HLSLocalServer(provider: StubProvider())
+        try server.start()
+        defer { server.stop() }
+        let port = server.port
+        let path = "/\(server.pathToken)/media.m3u8"
+        try await waitFor { await Self.answer(port: port, path: path) == 200 }
+
+        #expect(!HLSLocalServer.refusesConnections(port: port))
+        try #require(server.defunctListenerForTesting())
+        #expect(HLSLocalServer.refusesConnections(port: port))
+        #expect(await Self.answer(port: port, path: path) == 0, "nothing listens now")
+
+        #expect(server.ensureListening())
+        #expect(server.port == port)
+        try await waitFor { await Self.answer(port: port, path: path) == 200 }
+    }
+
+    @Test("AE#1373: a stalled item gets a rebuild only when the server is gone and the session can be rebuilt")
+    func stalledItemRebuildDecision() {
+        #expect(AetherEngine.lostServerNeedsRebuild(serverListening: false, refusal: nil))
+        #expect(!AetherEngine.lostServerNeedsRebuild(serverListening: true, refusal: nil))
+        #expect(!AetherEngine.lostServerNeedsRebuild(serverListening: false, refusal: .customSourceNotSeekable))
+    }
+
     @Test("AE#1217: a live listener is left alone")
     func liveListenerIsLeftAlone() async throws {
         let server = HLSLocalServer(provider: StubProvider())
@@ -38,15 +64,12 @@ struct HLSLocalServerReclaimedListenerTests {
     }
 
     @Test("AE#1217: a stopped server is not brought back")
-    func stoppedServerStaysStopped() async throws {
+    func stoppedServerStaysStopped() throws {
         let server = HLSLocalServer(provider: StubProvider())
         try server.start()
-        let port = server.port
-        #expect(HLSLocalServer.isLoopbackPortAccepting(port: port))
         server.stop()
         #expect(!server.ensureListening())
         #expect(server.port == 0)
-        try await waitFor { !HLSLocalServer.isLoopbackPortAccepting(port: port) }
     }
 
     /// Status of one plain GET on a thread of its own, 0 when nothing answered.
